@@ -21,22 +21,28 @@ fail() { echo "ERROR $*" >&2; exit 1; }
 
 typeset -a installed
 
-install_app() {             # copy an .app bundle into /Applications
+install_app() {             # copy an .app bundle into /Applications safely via staging
     local src="$1" dst="/Applications/${1:t}"
     [[ "${src:A}" == "${dst:A}" ]] && return 0
     stage "Installing ${1:t:r}"
+    local staging="/Applications/.${1:t}.lsm-stage.$$"
+    sudo rm -rf "$staging"
+    sudo ditto "$src" "$staging" || { sudo rm -rf "$staging"; fail "couldn't copy ${1:t}"; }
+    sudo xattr -dr com.apple.quarantine "$staging" 2>/dev/null
     sudo rm -rf "$dst"
-    sudo ditto "$src" "$dst" || fail "couldn't copy ${1:t}"
-    sudo xattr -dr com.apple.quarantine "$dst" 2>/dev/null
+    sudo mv "$staging" "$dst" || { sudo rm -rf "$staging"; fail "couldn't install ${1:t}"; }
     installed+=("$dst")
 }
 
 install_pkg() {             # run Apple's installer on a package
     stage "Running installer for ${1:t:r}"
     sudo installer -pkg "$1" -target / >&2 || fail "the package installer failed for ${1:t}"
-    # Apps the package created or replaced.
+    # Apps the package created or replaced (check Info.plist too for in-place upgrades).
     for a in /Applications/*.app /Applications/*/*.app; do
-        [[ -n $(find "$a" -maxdepth 0 -cnewer "$marker" 2>/dev/null) ]] && installed+=("$a")
+        if [[ -n $(find "$a" -maxdepth 0 -cnewer "$marker" 2>/dev/null) ]] ||
+           [[ -f "$a/Contents/Info.plist" && -n $(find "$a/Contents/Info.plist" -maxdepth 0 -cnewer "$marker" 2>/dev/null) ]]; then
+            installed+=("$a")
+        fi
     done
 }
 
@@ -109,13 +115,15 @@ for a in ${(u)installed}; do
     [[ -z "$name" ]] && name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleName" "$plist" 2>/dev/null)
     [[ -z "$name" ]] && name="${a:t:r}"
     ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist" 2>/dev/null)
-    [[ -z "$id" ]] && continue
+    [[ -n "$id" && "$id" =~ '^[A-Za-z0-9][A-Za-z0-9._-]*$' ]] || continue
     png="$icons/$id.png"
     # The icon exactly as Finder shows it (works for .icns and asset-catalog icons).
     osascript -l JavaScript - "$a" "$png" >/dev/null 2>&1 <<'JXA'
 ObjC.import('AppKit');
+function str(v) { return (v && !v.isNil()) ? ObjC.unwrap(v) : ''; }
 function run(argv) {
-  var img = $.NSWorkspace.sharedWorkspace.iconForFile(argv[0]);
+  var real = str($.NSURL.fileURLWithPath(argv[0]).URLByResolvingSymlinksInPath.path) || argv[0];
+  var img = $.NSWorkspace.sharedWorkspace.iconForFile(real);
   img.setSize($.NSMakeSize(256, 256));
   var rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
     null, 256, 256, 8, 4, true, false, "NSCalibratedRGBColorSpace", 0, 0);

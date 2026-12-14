@@ -63,6 +63,8 @@ private:
         int lights_w = 0, lights_h = 0;
         bool lights_hot = false;     // pointer over the traffic lights: show their glyphs
         bool dismissed = false;
+        int64_t dismissed_ms = 0;
+        std::vector<uint8_t> last_px;   // non-normal windows: preserved across inline <-> popup flips
         std::string hypr_addr;       // Hyprland's address for it (resizes go through hyprctl)
         bool addr_pending = false;   // being looked up
         double scale = 1;            // pixels per runtime point
@@ -105,6 +107,9 @@ private:
     void hypr_events();
     void tile_sync();
     void kick_sync();
+    void wl_clipboard_writer();
+    void wl_clipboard_watcher();
+    void stop_wl_watcher();
     void handle(const SDL_Event& e);
     uint32_t wid_of(SDL_WindowID id) const;
     static SDL_HitTestResult hit_cb(SDL_Window* win, const SDL_Point* pt, void* data);
@@ -118,7 +123,16 @@ private:
     std::map<uint32_t, HostWin> wins_;
     std::map<uint32_t, Op> pending_windows_, pending_frames_;            // by guest window id
     std::map<SDL_WindowID, uint32_t> by_sdl_;     // SDL window -> guest window id
-    std::string last_clip_;                        // set by us, from the guest
+    std::mutex clip_mu_;
+    std::string last_clip_;                        // last synced clipboard text (either direction)
+    std::condition_variable wl_clip_cv_;
+    std::optional<std::string> wl_clip_pending_;
+    bool wl_clip_stop_ = false;
+    bool has_wl_copy_ = false;
+    bool has_wl_paste_ = false;
+    std::thread wl_clip_write_t_, wl_clip_watch_t_;
+    std::atomic<bool> wl_watch_stop_{false};
+    std::atomic<int> wl_watch_pid_{-1};
     uint32_t pointer_win_ = 0;                     // guest window under the pointer
     struct ChromePress {
         uint32_t wid;
@@ -139,6 +153,11 @@ private:
     std::map<std::string, std::pair<uint32_t, double>> tiled_addrs_;   // Hyprland address -> window, scale
     std::thread tile_t_, events_t_;
     std::atomic<int> events_fd_{-1};
+    struct Life {
+        std::mutex mu;
+        SdlPresenter* self = nullptr;
+    };
+    std::shared_ptr<Life> life_;
 };
 
 // SDL scancode -> QEMU qcode (physical key). Ctrl acts as Command, like on Windows.

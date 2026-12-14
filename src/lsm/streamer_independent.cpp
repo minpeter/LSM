@@ -224,8 +224,12 @@ bool Streamer::direct_point(uint32_t wid, int x, int y, int& gx, int& gy) const 
     gx = g.x + x;
     gy = g.y + y;
     if (gx < 0 || gy < 0 || gx >= screen_w_ || gy >= screen_h_) return false;
-    for (const auto& [id, o] : wins_)
-        if (id != wid && o.z > g.z && gx >= o.x && gx < o.x + o.w && gy >= o.y && gy < o.y + o.h) return false;
+    for (const auto& [id, o] : wins_) {
+        if (id == wid || o.z <= g.z) continue;
+        if (o.kind == WindowKind::Overlay || o.kind == WindowKind::Tooltip || o.embedded) continue;
+        if (o.parent == wid && o.kind == WindowKind::Suggestion) continue;
+        if (gx >= o.x && gx < o.x + o.w && gy >= o.y && gy < o.y + o.h) return false;
+    }
     return true;
 }
 
@@ -255,20 +259,55 @@ void Streamer::independent_input() {
     std::map<std::string, int64_t> key_down_ms;
     std::set<int> buttons;
     std::map<int, int64_t> button_down_ms;
+    int64_t last_focus_ms = 0;
+    uint32_t last_focus_wid = 0;
 
+    auto min_key_hold = [](const std::string& code) -> int64_t {
+        // macOS polls virtual usb-kbd at 125 Hz (8 ms) and also ignores Caps Lock taps shorter
+        // than ~100 ms as accidental presses (including Caps Lock used for Korean 한/영 toggle).
+        return code == "caps_lock" ? 120 : 18;
+    };
     auto send = [&](const std::string& events) {
         std::string reply;
         return qmp.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + events + "]}}", reply, 1000)
                && reply.find("\"return\"") != std::string::npos;
     };
+    auto tap_key = [&](const std::string& code, int64_t hold_ms) {
+        if (!send(key_event(code, true))) return false;
+        sleep_ms(hold_ms);
+        return send(key_event(code, false));
+    };
+    auto send_wheel = [&](int wx, int wy, const std::string& code, int count) {
+        std::vector<std::string> batch;
+        if (auto mv = absolute_events(wx, wy); !mv.empty()) batch.push_back("M" + mv);
+        for (int i = 0; i < count; ++i) {
+            batch.push_back("E" + button_event(code, true));
+            batch.push_back("E" + button_event(code, false));
+        }
+        for (const auto& cmd : input_commands(batch))
+            if (!send(cmd)) break;
+    };
     auto release = [&] {
+        int64_t wait = 0;
+        const int64_t now = now_ms();
+        for (const auto& code : keys) {
+            if (auto kt = key_down_ms.find(code); kt != key_down_ms.end())
+                wait = std::max(wait, min_key_hold(code) - (now - kt->second));
+        }
+        for (int button : buttons) {
+            if (auto bt = button_down_ms.find(button); bt != button_down_ms.end())
+                wait = std::max(wait, int64_t(18) - (now - bt->second));
+        }
+        if (wait > 0) sleep_ms(wait);
         std::string events;
         auto add = [&](const std::string& e) { if (!events.empty()) events += ','; events += e; };
         for (const auto& code : keys) add(key_event(code, false));
         for (int button : buttons) add(button_event(kButtons[button], false));
         if (events.empty() || send(events)) {
             keys.clear();
+            key_down_ms.clear();
             buttons.clear();
+            button_down_ms.clear();
         }
     };
     auto request = [&](const std::string& command, bool count = true) {
@@ -309,30 +348,45 @@ void Streamer::independent_input() {
             request("resize " + id + " " + std::to_string(event.x) + " " + std::to_string(event.y));
             continue;
         }
-        if (event.kind == Input::Focus) { authorize("focus"); continue; }
+        if (event.kind == Input::Focus) {
+            authorize("focus");
+            last_focus_ms = now_ms();
+            last_focus_wid = event.wid;
+            continue;
+        }
         if (event.kind == Input::Close) {
             Win window;
             if (!authorize("close") && lookup(event.wid, window) && window.kind == WindowKind::Dialog && authorize("key"))
-                send(key_event("esc", true) + "," + key_event("esc", false));
+                tap_key("esc", 20);
             continue;
         }
         if (event.kind == Input::Dismiss) {
-            if (authorize("dismiss")) send(key_event("esc", true) + "," + key_event("esc", false));
+            if (authorize("dismiss")) tap_key("esc", 20);
             continue;
         }
         if (event.kind == Input::Key) {
             if (event.down) {
-                const bool here = keyboard_target(event.wid);
-                if (here) ++direct_;
-                if ((here || authorize("key")) && send(key_event(event.code, true))) {
+                bool allowed = keyboard_target(event.wid);
+                if (allowed) {
+                    ++direct_;
+                } else {
+                    allowed = authorize("key");
+                    if (!allowed && event.wid == last_focus_wid && now_ms() - last_focus_ms < 500) {
+                        for (int i = 0; i < 4 && !allowed && watching(); ++i) {
+                            sleep_ms(20);
+                            allowed = keyboard_target(event.wid) || authorize("key");
+                        }
+                    }
+                }
+                if (allowed && send(key_event(event.code, true))) {
                     keys.insert(event.code);
                     key_down_ms[event.code] = now_ms();
                 }
             } else if (keys.contains(event.code)) {
-                // macOS polls virtual usb-kbd at 125 Hz (8 ms); a <18 ms down->up pair can be missed.
+                const int64_t min_hold = min_key_hold(event.code);
                 if (auto kt = key_down_ms.find(event.code); kt != key_down_ms.end()) {
                     const int64_t held = now_ms() - kt->second;
-                    if (held < 18) sleep_ms(18 - held);
+                    if (held < min_hold) sleep_ms(min_hold - held);
                     key_down_ms.erase(kt);
                 }
                 if (send(key_event(event.code, false))) keys.erase(event.code);
@@ -350,11 +404,8 @@ void Streamer::independent_input() {
                 if (!keyboard_target(event.wid)) continue;
             } else {
                 ++direct_;
-                auto events = absolute_events(gx, gy);
-                if (event.kind == Input::Wheel)
-                    for (int i = 0; i < event.count; ++i)
-                        events += "," + button_event(event.code, true) + "," + button_event(event.code, false);
-                send(events);
+                if (event.kind == Input::Wheel) send_wheel(gx, gy, event.code, event.count);
+                else if (auto events = absolute_events(gx, gy); !events.empty()) send(events);
                 continue;
             }
         }
@@ -388,10 +439,8 @@ void Streamer::independent_input() {
                 else buttons.erase(event.button);
             }
         } else if (!events.empty()) {
-            if (event.kind == Input::Wheel)
-                for (int i = 0; i < event.count; ++i)
-                    events += "," + button_event(event.code, true) + "," + button_event(event.code, false);
-            send(events);
+            if (event.kind == Input::Wheel) send_wheel(gx, gy, event.code, event.count);
+            else send(events);
         }
     }
     release();

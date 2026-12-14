@@ -7,6 +7,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -137,6 +138,7 @@ public:
     static constexpr uint16_t kVncPort = 5915;
 
 private:
+    friend struct StreamerTestPeer;
     struct Win : GuestWindow {
         int64_t changed_ms = 0;
         int missing = 0;
@@ -166,6 +168,7 @@ private:
     void capture_loop();
     void vnc_loop();
     void input_loop();
+    void clip_loop();
     void apply_window_list(const std::string& list);
     void arrange_loop();
     void drag(int x0, int y0, int x1, int y1);
@@ -227,7 +230,10 @@ private:
     std::mutex sh_mu_;
     Proc sh_;                                 // persistent ssh + zsh -s
     std::mutex clip_mu_;
+    std::condition_variable clip_cv_;
     std::string last_clip_;
+    std::optional<std::string> pending_clip_;
+    std::atomic<int> clip_pid_{-1};
     std::atomic<int> watch_pid_{-1};
     std::atomic<int64_t> last_raise_ms_{0};
 
@@ -240,7 +246,7 @@ private:
     std::map<uint32_t, int64_t> uncovered_ms_; // tiling: last raise per window
     std::atomic<bool> arranging_{false};      // a corner drag is running: host pointer input waits
 
-    std::thread watch_t_, capture_t_, vnc_t_, input_t_, arrange_t_, profile_t_;
+    std::thread watch_t_, capture_t_, vnc_t_, input_t_, arrange_t_, profile_t_, clip_t_;
 };
 
 } // namespace lsm::lnx

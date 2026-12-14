@@ -23,63 +23,18 @@ fail() { last=$*; echo "error: $*" >&2; exit 1; }
 trap 'rc=$?; [[ $rc == 0 ]] || state failed "$step" "${last:-Stopped}"' EXIT
 
 reims_ctl() {
-    local c=${REIMS_CTL:-$HOME/.cargo/bin/reims-ctl}
-    [[ -x $c ]] || c=$(command -v reims-ctl || true)
+    if [[ -n ${REIMS_CTL:-} && -x $REIMS_CTL ]]; then printf '%s\n' "$REIMS_CTL"; return 0; fi
+    for c in "$HOME/.local/bin/reims-ctl" "$HOME/.cargo/bin/reims-ctl"; do
+        [[ -x $c ]] && { printf '%s\n' "$c"; return 0; }
+    done
+    local c
+    c=$(command -v reims-ctl 2>/dev/null || true)
     [[ -n $c ]] && printf '%s\n' "$c"
 }
 
 if [[ ${1:-} == --check ]]; then reims_ctl >/dev/null; exit; fi
 
-if reims_ctl >/dev/null; then
-    state done 3 "Reims is installed"
-    echo "Reims is already installed: $(reims_ctl)"
-    exit 0
-fi
-
-# Reims refuses to start a VM below Linux 7.2. Say so now, not after a long build.
-kernel=$(uname -r)
-if [[ ${LSM_SKIP_KERNEL_CHECK:-} != 1 ]]; then
-    IFS=. read -r kmaj kmin _ <<< "$kernel"
-    kmin=${kmin%%[!0-9]*}
-    if (( kmaj < 7 || (kmaj == 7 && kmin < 2) )); then
-        step=1; fail "This PC runs Linux $kernel. macOS needs Linux 7.2 or newer. Update the kernel, restart, and open LSM again."
-    fi
-fi
-
-# Without a terminal, sudo asks through a small window of the LSM app. Reims's installer calls
-# plain `sudo`, so a shim first in PATH adds -A.
-shim=$(mktemp -d)
-trap 'rc=$?; rm -rf -- "$shim"; [[ $rc == 0 ]] || state failed "$step" "${last:-Stopped}"' EXIT
-real_sudo=$(command -v sudo || true)
-[[ -n $real_sudo || $EUID == 0 ]] || { step=1; fail "sudo is missing. Install it, or run this as root."; }
-if [[ ! -t 0 && $EUID != 0 ]]; then
-    askpass=${LSM_ASKPASS:-$(command -v lsm-launcher || true)}
-    [[ -n $askpass ]] || { step=1; fail "No window to ask for your password. Run lsm prepare in a terminal."; }
-    cat > "$shim/askpass" <<EOF
-#!/bin/sh
-exec "$askpass" --askpass "\$@"
-EOF
-    cat > "$shim/sudo" <<EOF
-#!/bin/sh
-exec "$real_sudo" -A "\$@"
-EOF
-    chmod +x "$shim/askpass" "$shim/sudo"
-    export SUDO_ASKPASS=$shim/askpass PATH=$shim:$PATH
-fi
-
-# Reims's installer needs git and curl before it can install the rest.
-step=1; last="Installing git and curl"; state running 1 "$last"
-if ! command -v git >/dev/null || ! command -v curl >/dev/null; then
-    . /etc/os-release
-    case " ${ID:-} ${ID_LIKE:-} " in
-        *" debian "*|*" ubuntu "*) sudo apt-get update && sudo apt-get install -y git curl ca-certificates ;;
-        *" fedora "*) sudo dnf install -y git-core curl ca-certificates ;;
-        *" arch "*) sudo pacman -S --needed --noconfirm git curl ca-certificates ;;
-        *) fail "Install git and curl for ${ID:-this distro}, then try again." ;;
-    esac
-fi
-
-# Ensure /dev/udmabuf and vm.max_map_count are configured for QEMU + reims-vgpu.
+# Ensure /dev/udmabuf, vm.max_map_count, and Hyprland rules are configured for QEMU + reims-vgpu.
 configure_host_tuning() {
     if [[ ! -e /etc/udev/rules.d/99-udmabuf.rules ]]; then
         echo 'KERNEL=="udmabuf", MODE="0666"' | sudo tee /etc/udev/rules.d/99-udmabuf.rules >/dev/null
@@ -101,6 +56,64 @@ HYPR
     fi
 }
 
+setup_sudo_shim() {
+    [[ -n ${shim:-} ]] && return 0
+    shim=$(mktemp -d)
+    trap 'rc=$?; rm -rf -- "$shim"; [[ $rc == 0 ]] || state failed "$step" "${last:-Stopped}"' EXIT
+    real_sudo=$(command -v sudo || true)
+    [[ -n $real_sudo || $EUID == 0 ]] || { step=1; fail "sudo is missing. Install it, or run this as root."; }
+    if [[ ! -t 0 && $EUID != 0 ]]; then
+        askpass=${LSM_ASKPASS:-$(command -v lsm-launcher || true)}
+        [[ -n $askpass ]] || { step=1; fail "No window to ask for your password. Run lsm prepare in a terminal."; }
+        cat > "$shim/askpass" <<EOF
+#!/bin/sh
+exec "$askpass" --askpass "\$@"
+EOF
+        cat > "$shim/sudo" <<EOF
+#!/bin/sh
+exec "$real_sudo" -A "\$@"
+EOF
+        chmod +x "$shim/askpass" "$shim/sudo"
+        export SUDO_ASKPASS=$shim/askpass PATH=$shim:$PATH
+    fi
+}
+
+if reims_ctl >/dev/null; then
+    if [[ ! -e /etc/udev/rules.d/99-udmabuf.rules || $(cat /proc/sys/vm/max_map_count 2>/dev/null || echo 0) -lt 262144 ]]; then
+        setup_sudo_shim
+    fi
+    configure_host_tuning
+    state done 3 "Reims is installed"
+    echo "Reims is already installed: $(reims_ctl)"
+    exit 0
+fi
+
+# Reims refuses to start a VM below Linux 7.2. Say so now, not after a long build.
+kernel=$(uname -r)
+if [[ ${LSM_SKIP_KERNEL_CHECK:-} != 1 ]]; then
+    IFS=. read -r kmaj kmin _ <<< "$kernel"
+    kmin=${kmin%%[!0-9]*}
+    if (( kmaj < 7 || (kmaj == 7 && kmin < 2) )); then
+        step=1; fail "This PC runs Linux $kernel. macOS needs Linux 7.2 or newer. Update the kernel, restart, and open LSM again."
+    fi
+fi
+
+# Without a terminal, sudo asks through a small window of the LSM app. Reims's installer calls
+# plain `sudo`, so a shim first in PATH adds -A.
+setup_sudo_shim
+
+# Reims's installer needs git and curl before it can install the rest.
+step=1; last="Installing git and curl"; state running 1 "$last"
+if ! command -v git >/dev/null || ! command -v curl >/dev/null; then
+    . /etc/os-release
+    case " ${ID:-} ${ID_LIKE:-} " in
+        *" debian "*|*" ubuntu "*) sudo apt-get update && sudo apt-get install -y git curl ca-certificates ;;
+        *" fedora "*) sudo dnf install -y git-core curl ca-certificates ;;
+        *" arch "*) sudo pacman -S --needed --noconfirm git curl ca-certificates ;;
+        *) fail "Install git and curl for ${ID:-this distro}, then try again." ;;
+    esac
+fi
+
 install_prebuilt_reims() {
     [[ $(uname -m) == x86_64 ]] || return 1
     [[ ${REIMS_FROM_SOURCE:-0} == 0 ]] || return 1
@@ -113,7 +126,7 @@ install_prebuilt_reims() {
     if [[ -f /etc/os-release ]]; then
         . /etc/os-release
         if [[ " ${ID:-} ${ID_LIKE:-} " == *" arch "* ]]; then
-            local pkgs=(spice libslirp dtc sdl3 jq)
+            local pkgs=(spice libslirp dtc sdl3 jq sshfs)
             if ! ls /usr/share/vulkan/icd.d/*.json >/dev/null 2>&1; then pkgs+=(vulkan-swrast); fi
             sudo pacman -S --needed --noconfirm "${pkgs[@]}" || return 1
         fi

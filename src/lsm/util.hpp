@@ -26,8 +26,12 @@ std::string setting(const std::string& key);
 bool set_setting(const std::string& key, const std::string& value);   // empty value: remove
 // Experimental: window-mode = tiled hands window sizes to the compositor (Hyprland tiling).
 bool tiling_enabled();
-// reims-ctl's binary: $REIMS_CTL, else ~/.cargo/bin/reims-ctl, else reims-ctl on PATH.
+// reims-ctl's binary: $REIMS_CTL, else ~/.local/bin/reims-ctl, ~/.cargo/bin/reims-ctl, or PATH.
 std::string reims_ctl_bin();
+// Live Hyprland instance signature: validates $HYPRLAND_INSTANCE_SIGNATURE against its .socket2.sock,
+// or auto-discovers the newest live instance under $XDG_RUNTIME_DIR/hypr/*/.socket2.sock (and updates
+// $HYPRLAND_INSTANCE_SIGNATURE so child hyprctl calls succeed). Empty when Hyprland isn't running.
+std::string hyprland_signature();
 // The runtime's VM folder: the one reims-ctl's registry names, else (not made yet) the vm-dir
 // setting for lsm-default, else default_vm_dir().
 std::string vm_dir(const std::string& vm);

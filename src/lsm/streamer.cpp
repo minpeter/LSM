@@ -202,6 +202,7 @@ void Streamer::start(const std::vector<std::string>& apps) {
     startup_apps_ = apps;
     opening_apps_.store(!apps.empty());
     fs::create_directories(root_ + "/tmp");
+    clip_t_ = std::thread(&Streamer::clip_loop, this);
     if (mode_ == CaptureMode::Independent) {
         watch_t_ = std::thread(&Streamer::independent_watch, this);
         input_t_ = std::thread(&Streamer::independent_input, this);
@@ -223,11 +224,13 @@ void Streamer::stop() {
     if (!running_.exchange(false)) return;
     initial_launch_complete();
     if (int p = watch_pid_.load(); p > 0) ::kill(p, SIGTERM);
+    if (int p = clip_pid_.load(); p > 0) ::kill(p, SIGTERM);
     if (int s = vnc_sock_.load(); s >= 0) shutdown(s, SHUT_RDWR);
     in_cv_.notify_all();
     cap_cv_.notify_all();
     ar_cv_.notify_all();
-    for (auto* t : {&watch_t_, &capture_t_, &vnc_t_, &input_t_, &arrange_t_})
+    clip_cv_.notify_all();
+    for (auto* t : {&watch_t_, &capture_t_, &vnc_t_, &input_t_, &arrange_t_, &clip_t_})
         if (t->joinable()) t->join();
     if (profile_t_.joinable()) profile_t_.join();
     std::lock_guard<std::mutex> lk(sh_mu_);
@@ -238,6 +241,17 @@ int Streamer::guest_exec(const std::string& command, std::string* out, int64_t t
     auto a = ssh_argv(ssh_port_);
     a.push_back(command);
     return run(a, out, timeout_ms);
+}
+
+static bool write_all_fd(int fd, const char* data, size_t len) {
+    size_t pos = 0;
+    while (pos < len) {
+        const ssize_t n = ::write(fd, data + pos, len - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        pos += static_cast<size_t>(n);
+    }
+    return true;
 }
 
 // One SSH session kept open with a shell on the other end: commands run in milliseconds
@@ -252,7 +266,7 @@ int Streamer::quick(const std::string& command, std::string* out, int64_t timeou
             if (!spawn(a, sh_)) return -1;
         }
         std::string line = command + " 2>&1; echo \"__LSM_RC__ $?\"\n";
-        if (::write(sh_.in_w, line.data(), line.size()) != static_cast<ssize_t>(line.size())) {
+        if (!write_all_fd(sh_.in_w, line.data(), line.size())) {
             kill_proc(sh_);
             continue;
         }
@@ -272,16 +286,41 @@ int Streamer::quick(const std::string& command, std::string* out, int64_t timeou
     return -1;
 }
 
+void Streamer::clip_loop() {
+    while (running_.load()) {
+        std::string text;
+        {
+            std::unique_lock<std::mutex> lk(clip_mu_);
+            clip_cv_.wait(lk, [&] { return pending_clip_.has_value() || !running_.load(); });
+            if (!running_.load()) break;
+            text = std::move(*pending_clip_);
+            pending_clip_.reset();
+        }
+        if (!watching_.load()) continue;
+        // Pipe raw UTF-8 directly to pbcopy over the multiplexed SSH ControlMaster:
+        // handles arbitrary payloads up to 1 MB cleanly with no zsh ARG_MAX or sh_mu_ stall.
+        auto a = ssh_argv(ssh_port_);
+        a.push_back("LANG=en_US.UTF-8 pbcopy");
+        Proc p;
+        if (!spawn(a, p)) continue;
+        clip_pid_.store(p.pid);
+        const bool ok = write_all_fd(p.in_w, text.data(), text.size());
+        close_in(p);
+        if (!ok) kill_proc(p);
+        else wait_exit(p, 15000);
+        clip_pid_.store(-1);
+    }
+}
+
 void Streamer::set_guest_clipboard(const std::string& text) {
     if (text.empty() || text.size() > 1000000 || !watching_.load()) return;
     {
         std::lock_guard<std::mutex> lk(clip_mu_);
         if (text == last_clip_) return;   // came from the guest
         last_clip_ = text;
+        pending_clip_ = text;
     }
-    std::thread([this, text] {
-        quick("printf %s '" + b64_encode(text) + "' | base64 -D | LANG=en_US.UTF-8 pbcopy", nullptr, 15000);
-    }).detach();
+    clip_cv_.notify_one();
 }
 
 // The apps opened last, newest first, one per line (at most 10).
@@ -459,7 +498,9 @@ void Streamer::after_connect() {
         if (mode_ == CaptureMode::DesktopCrop && tiling_enabled())
             quick("defaults write -g NSUserKeyEquivalents -dict-add Fill '@~^f'", nullptr, 15000);
         // Keys go in as physical positions, so macOS has to use the host's layout.
-        const std::string id = mac_layout(host_layout());
+        // Do not overwrite an active CJK / Korean input source with com.apple.keylayout.US.
+        const std::string host_kb = host_layout();
+        const std::string id = mac_layout(host_kb);
         std::string out;
         const std::string js =
             "ObjC.import('Carbon');"
@@ -469,8 +510,13 @@ void Streamer::after_connect() {
             "var l=$.TISCreateInputSourceList($.NSDictionary.dictionaryWithObjectForKey($('" + id + "'),$('TISPropertyInputSourceID')),true);"
             "if(!l||l.isNil()||l.count==0)throw 'no layout';var s=l.objectAtIndex(0);"
             "$.TISEnableInputSource(s);$.TISSelectInputSource(s);'ok'";
-        // Starting osascript costs about half a second: skip it when macOS already uses the layout.
-        int rc = quick("[ \"$(defaults read com.apple.HIToolbox AppleCurrentKeyboardLayoutInputSourceID 2>/dev/null)\" = " +
+        const bool preserve_cjk = env("KEYBOARD").empty() && (host_kb == "us" || host_kb == "kr" || host_kb == "jp");
+        const std::string cjk_guard = preserve_cjk
+            ? "defaults read com.apple.HIToolbox AppleSelectedInputSources 2>/dev/null | grep -qE 'com\\.apple\\.inputmethod\\.|Korean|Hangul|Kotoeri|SCIM|TCIM|TYIM' || "
+            : "";
+        // Starting osascript costs about half a second: skip it when macOS already uses the layout
+        // or when a CJK/Korean IME is currently active.
+        int rc = quick(cjk_guard + "[ \"$(defaults read com.apple.HIToolbox AppleCurrentKeyboardLayoutInputSourceID 2>/dev/null)\" = " +
                        sh_quote(id) + " ] || osascript -l JavaScript -e " + sh_quote(js), &out, 15000);
         log_line("stream", "macOS keyboard layout " + id + (rc == 0 ? "" : " not set: " + out));
         if (!running()) return;
@@ -1446,7 +1492,7 @@ void Streamer::close_window(uint32_t wid) {
 
 Streamer::Hit Streamer::hit_test(uint32_t wid, int x, int y) {
     Win g;
-    if (!lookup(wid, g) || !g.is_toplevel() || g.is_setup_assistant()) return Hit::Content;
+    if (!lookup(wid, g) || !g.normal() || g.is_setup_assistant()) return Hit::Content;
     if (g.independent && g.buttons.size() == 3) {
         // LSM's own traffic lights, where macOS has them (see GuestWindow::buttons).
         static constexpr Hit kinds[3] = {Hit::Close, Hit::Minimize, Hit::Zoom};

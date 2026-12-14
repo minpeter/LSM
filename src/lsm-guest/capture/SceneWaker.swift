@@ -8,10 +8,17 @@ import Foundation
 // still looks on its own now and then, for what no notification covers (tooltips, for one).
 @MainActor
 final class SceneWaker {
+    private struct ObserverEntry {
+        let observer: AXObserver
+        var added: Set<String>
+        var complete: Bool
+    }
+
     private var pending = false
-    private var waiter: (id: Int, continuation: CheckedContinuation<Void, Never>)?
+    private var waiter: (id: Int, continuation: CheckedContinuation<Bool, Never>)?
+    private var sleepTask: Task<Void, Never>?
     private var next = 0
-    private var observers: [pid_t: AXObserver] = [:]
+    private var observers: [pid_t: ObserverEntry] = [:]
     private var tokens: [NSObjectProtocol] = []
 
     private static let notifications = [
@@ -29,60 +36,89 @@ final class SceneWaker {
                      NSWorkspace.didUnhideApplicationNotification] {
             tokens.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.watchApps()
+                    self?.refreshObservers()
                     self?.kick()
                 }
             })
         }
-        watchApps()
+        refreshObservers()
     }
 
     func stop() {
+        sleepTask?.cancel()
+        sleepTask = nil
         for token in tokens { NSWorkspace.shared.notificationCenter.removeObserver(token) }
         tokens.removeAll()
-        for observer in observers.values {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        for entry in observers.values {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(entry.observer), .defaultMode)
         }
         observers.removeAll()
     }
 
-    // One observer per regular app; apps that quit drop theirs.
-    private func watchApps() {
+    // One observer per regular app (plus any non-regular agent with visible windows).
+    // Retries apps that previously timed out (.cannotComplete) during launch or registration.
+    func refreshObservers(extraPids: Set<pid_t> = []) {
         let apps = NSWorkspace.shared.runningApplications.filter {
             $0.activationPolicy == .regular && $0.isFinishedLaunching
         }
-        let pids = Set(apps.map(\.processIdentifier))
-        for (pid, observer) in observers where !pids.contains(pid) {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        var pids = Set(apps.map(\.processIdentifier))
+        pids.formUnion(extraPids)
+        pids.remove(getpid())
+        for (pid, entry) in observers where !pids.contains(pid) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(entry.observer), .defaultMode)
             observers[pid] = nil
         }
         let me = Unmanaged.passUnretained(self).toOpaque()
-        for pid in pids where observers[pid] == nil && pid != getpid() {
-            var created: AXObserver?
-            let callback: AXObserverCallback = { _, _, _, refcon in
-                guard let refcon else { return }
-                let waker = Unmanaged<SceneWaker>.fromOpaque(refcon).takeUnretainedValue()
-                MainActor.assumeIsolated { waker.kick() }
+        let callback: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            let waker = Unmanaged<SceneWaker>.fromOpaque(refcon).takeUnretainedValue()
+            MainActor.assumeIsolated { waker.kick() }
+        }
+        for pid in pids {
+            if let existing = observers[pid], existing.complete { continue }
+            let observer: AXObserver
+            var added: Set<String>
+            let isNew: Bool
+            if let existing = observers[pid] {
+                observer = existing.observer
+                added = existing.added
+                isNew = false
+            } else {
+                var created: AXObserver?
+                guard AXObserverCreate(pid, callback, &created) == .success, let obs = created else { continue }
+                observer = obs
+                added = []
+                isNew = true
             }
-            guard AXObserverCreate(pid, callback, &created) == .success, let observer = created else { continue }
             let app = AXUIElementCreateApplication(pid)
-            var registered = false
-            for name in Self.notifications {
+            var sawTimeout = false
+            var registeredAny = !isNew
+            for name in Self.notifications where !added.contains(name) {
                 let result = AXObserverAddNotification(observer, app, name as CFString, me)
-                // Fall back to the scene poll while the app is unresponsive.
-                if result == .cannotComplete { break }
-                if result == .success { registered = true }
+                if result == .cannotComplete {
+                    sawTimeout = true
+                    break
+                }
+                if result == .success || result == .notificationAlreadyRegistered {
+                    registeredAny = true
+                }
+                // Treat unsupported notifications as handled so we don't retry them forever.
+                added.insert(name)
             }
-            guard registered else { continue }
-            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
-            observers[pid] = observer
+            if isNew {
+                guard registeredAny else { continue }
+                CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+            }
+            observers[pid] = ObserverEntry(observer: observer, added: added, complete: !sawTimeout)
         }
     }
 
     func kick() {
+        sleepTask?.cancel()
+        sleepTask = nil
         if let waiter {
             self.waiter = nil
-            waiter.continuation.resume()
+            waiter.continuation.resume(returning: true)
         } else {
             pending = true
         }
@@ -96,17 +132,16 @@ final class SceneWaker {
         }
         next += 1
         let id = next
-        var timedOut = false
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             waiter = (id, continuation)
-            Task { @MainActor [weak self] in
+            sleepTask?.cancel()
+            sleepTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(milliseconds))
-                guard let self, let waiter = self.waiter, waiter.id == id else { return }
+                guard !Task.isCancelled, let self, let waiter = self.waiter, waiter.id == id else { return }
                 self.waiter = nil
-                timedOut = true
-                waiter.continuation.resume()
+                self.sleepTask = nil
+                waiter.continuation.resume(returning: false)
             }
         }
-        return !timedOut
     }
 }

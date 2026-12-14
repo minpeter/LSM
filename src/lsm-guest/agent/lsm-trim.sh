@@ -51,7 +51,6 @@ user_jobs=(
   com.apple.AddressBook.SourceSync com.apple.AddressBook.abd com.apple.AddressBook.AssistantService
   com.apple.metrickitd com.apple.diagnosticextensionsd com.apple.ReportCrash com.apple.spindump_agent
   com.apple.accessibility.heard com.apple.wifi.WiFiAgent com.apple.remindd com.apple.SafariBookmarksSyncAgent
-  com.apple.weatherd com.apple.tipsd com.apple.helpd
   com.apple.AirPlayUIAgent com.apple.SidecarDisplayAgent com.apple.BiomeAgent
 )
 system_jobs=(

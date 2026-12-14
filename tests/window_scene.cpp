@@ -117,4 +117,21 @@ int main() {
           "In-bounds nested Bookmarks submenu composites inline inside the root window");
     check(!show_inline(overflow_menu, aside_ind, true, &aside_ind),
           "A menu extending past the parent window falls back to a Wayland popup");
+
+    // Inline menu and nested submenu bounds map clicks in the top 52px accurately to menu-local coords.
+    const InlineRect aside_rect{0, 0, double(aside_ind.w), double(aside_ind.h)};
+    const auto menu_rect = inline_bounds(aside_ind, aside_ind, aside_rect, profiles_menu);
+    const auto sub_rect = inline_bounds(aside_ind, profiles_menu, menu_rect, bookmarks_sub);
+    double mx = sub_rect.x + 49, my = sub_rect.y + 26;
+    check(sub_rect.to_local(bookmarks_sub, mx, my) && mx == 49 && my == 26,
+          "Top 52px of a 300x72 nested Bookmarks submenu maps accurately to submenu coordinates");
+
+    // Layer-0 menus, submenus, modal sheets, and suggestions are never normal() toplevel windows.
+    check(aside_ind.normal(), "Primary Aside window is normal()");
+    check(!profiles_menu.normal() && !bookmarks_sub.normal() && !sheet.normal(),
+          "Layer-0 menus, submenus, and sheets must not satisfy normal()");
+    const GuestWindow suggestion_ind{.wid=1279, .pid=1919, .layer=0, .z=4, .x=11, .y=42, .w=66, .h=20,
+                                     .parent=67, .kind=WindowKind::Suggestion, .independent=true};
+    check(!suggestion_ind.normal() && !show_inline(suggestion_ind, aside_ind, true, &aside_ind),
+          "Suggestion overlays are non-normal and not inlined");
 }

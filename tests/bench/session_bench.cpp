@@ -33,13 +33,15 @@ public:
     // frames whether or not anything changed.
     void present(uint32_t wid, int, int, std::vector<uint8_t>&& px) override {
         bool changed;
+        size_t bytes = 0;
         {
             std::lock_guard lock(mu_);
             auto& last = frames_[wid];
             changed = last != px;
             last = std::move(px);
+            bytes = last.size();
         }
-        seen(wid, frames_[wid].size(), true, changed);
+        seen(wid, bytes, true, changed);
     }
     void present_rects(uint32_t wid, int, int, std::vector<PixelRect>&&, std::vector<uint8_t>&& px) override { seen(wid, px.size(), false, true); }
 

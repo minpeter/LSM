@@ -77,6 +77,8 @@ func writeToken(_ path: String) -> String? {
 
 final class Connection: @unchecked Sendable {
     private let fd: Int32
+    private var readBuf: [UInt8] = []
+    private var readPos = 0
 
     init(_ fd: Int32) {
         self.fd = fd
@@ -88,6 +90,23 @@ final class Connection: @unchecked Sendable {
 
     deinit { close(fd) }
 
+    func shutdownPeer() {
+        _ = Darwin.shutdown(fd, SHUT_RDWR)
+    }
+
+    func isClosedByPeer() -> Bool {
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+        let rc = poll(&pfd, 1, 0)
+        if rc <= 0 { return false }
+        if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 { return true }
+        if (pfd.revents & Int16(POLLIN)) != 0 {
+            var byte: UInt8 = 0
+            let n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+            return n == 0
+        }
+        return false
+    }
+
     // Limit the time a new peer can hold the socket without authenticating.
     func receiveTimeout(_ seconds: Int) {
         var timeout = timeval(tv_sec: seconds, tv_usec: 0)
@@ -96,15 +115,31 @@ final class Connection: @unchecked Sendable {
 
     func line() -> String? {
         var bytes = [UInt8]()
-        while bytes.count < 512 {
-            var byte: UInt8 = 0
-            let n = read(fd, &byte, 1)
+        bytes.reserveCapacity(64)
+        while true {
+            while readPos < readBuf.count {
+                let byte = readBuf[readPos]
+                readPos += 1
+                if byte == 10 {
+                    if readPos == readBuf.count {
+                        readBuf.removeAll(keepingCapacity: true)
+                        readPos = 0
+                    }
+                    return String(bytes: bytes, encoding: .utf8)
+                }
+                if bytes.count >= 512 { return nil }
+                bytes.append(byte)
+            }
+            readBuf.removeAll(keepingCapacity: true)
+            readPos = 0
+            var chunk = [UInt8](repeating: 0, count: 1024)
+            let n = chunk.withUnsafeMutableBytes { buf in
+                read(fd, buf.baseAddress!, buf.count)
+            }
             if n < 0 && errno == EINTR { continue }
-            guard n == 1 else { return nil }
-            if byte == 10 { return String(bytes: bytes, encoding: .utf8) }
-            bytes.append(byte)
+            guard n > 0 else { return nil }
+            readBuf.append(contentsOf: chunk[0..<n])
         }
-        return nil
     }
 
     func send(_ line: String) -> Bool { send(Data((line + "\n").utf8)) }
@@ -142,13 +177,19 @@ final class Connection: @unchecked Sendable {
 final class VideoMailbox: @unchecked Sendable {
     private let condition = NSCondition()
     private let partial: Bool
+    private let onFinish: (@Sendable () -> Void)?
     private var allowed: [UInt32: UUID] = [:]
-    private var frames: [UInt32: Capture] = [:]
+    private var frames: [UInt32: (capture: Capture, token: UUID)] = [:]
     private var order: [UInt32] = []
     private var sent: [UInt32: Data] = [:]       // the pixels the host has, per window
     private var lastFull: [UInt32: Date] = [:]
+    private var peerRef: Connection?
+    private var lastActivity = ContinuousClock.now
 
-    init(partial: Bool) { self.partial = partial }
+    init(partial: Bool, onFinish: (@Sendable () -> Void)? = nil) {
+        self.partial = partial
+        self.onFinish = onFinish
+    }
     private var scene: String?
     private var clipboard: String?
     private var notice: String?
@@ -156,8 +197,12 @@ final class VideoMailbox: @unchecked Sendable {
 
     func update(_ line: String, allowed next: [UInt32: UUID]) {
         condition.lock()
+        guard !ended else {
+            condition.unlock()
+            return
+        }
         scene = line
-        frames = frames.filter { next[$0.key] == allowed[$0.key] && next[$0.key] != nil }
+        frames = frames.filter { id, entry in next[id] == entry.token }
         order.removeAll { frames[$0] == nil }
         // A new stream for a window starts with a full frame.
         for (id, token) in next where allowed[id] != token { sent[id] = nil }
@@ -172,7 +217,7 @@ final class VideoMailbox: @unchecked Sendable {
         condition.lock()
         if !ended, allowed[id] == token {
             if frames[id] == nil { order.append(id) }
-            frames[id] = capture
+            frames[id] = (capture, token)
             condition.signal()
         }
         condition.unlock()
@@ -180,15 +225,19 @@ final class VideoMailbox: @unchecked Sendable {
 
     func copy(_ line: String) {
         condition.lock()
-        clipboard = line
-        condition.signal()
+        if !ended {
+            clipboard = line
+            condition.signal()
+        }
         condition.unlock()
     }
 
     func report(_ message: String) {
         condition.lock()
-        notice = "D " + message.components(separatedBy: .newlines).joined(separator: " ")
-        condition.signal()
+        if !ended {
+            notice = "D " + message.components(separatedBy: .newlines).joined(separator: " ")
+            condition.signal()
+        }
         condition.unlock()
     }
 
@@ -198,14 +247,45 @@ final class VideoMailbox: @unchecked Sendable {
         return ended
     }
 
-    func finish() {
+    var isStaleOrClosed: Bool {
         condition.lock()
-        ended = true
-        condition.signal()
+        let isEnded = ended
+        let peer = peerRef
+        let idle = ContinuousClock.now - lastActivity
         condition.unlock()
+        if isEnded { return true }
+        if let peer, peer.isClosedByPeer() { return true }
+        return idle > .seconds(2)
+    }
+
+    func finish() {
+        let callback: (@Sendable () -> Void)?
+        let activePeer: Connection?
+        condition.lock()
+        let wasEnded = ended
+        ended = true
+        frames.removeAll()
+        order.removeAll()
+        sent.removeAll()
+        lastFull.removeAll()
+        allowed.removeAll()
+        scene = nil
+        clipboard = nil
+        notice = nil
+        activePeer = peerRef
+        peerRef = nil
+        callback = wasEnded ? nil : onFinish
+        condition.broadcast()
+        condition.unlock()
+        activePeer?.shutdownPeer()
+        callback?()
     }
 
     func write(to peer: Connection) {
+        condition.lock()
+        peerRef = peer
+        lastActivity = ContinuousClock.now
+        condition.unlock()
         defer { finish() }
         guard peer.send("H 1") else { return }
         // Linux drops a connection that stays silent for 5 s. Unchanged frames send nothing.
@@ -214,7 +294,7 @@ final class VideoMailbox: @unchecked Sendable {
         while true {
             condition.lock()
             if !ended, scene == nil, clipboard == nil, notice == nil, order.isEmpty {
-                _ = condition.wait(until: Date(timeIntervalSinceNow: 1))
+                _ = condition.wait(until: Date(timeIntervalSinceNow: 0.25))
             }
             let done = ended
             let nextScene = scene
@@ -224,7 +304,7 @@ final class VideoMailbox: @unchecked Sendable {
             clipboard = nil
             notice = nil
             let nextID = order.isEmpty ? nil : order.removeFirst()
-            let capture = nextID.flatMap { frames.removeValue(forKey: $0) }
+            let entry = nextID.flatMap { frames.removeValue(forKey: $0) }
             var previous = nextID.flatMap { sent.removeValue(forKey: $0) }
             let full = nextID.flatMap { lastFull[$0] } ?? .distantPast
             condition.unlock()
@@ -232,24 +312,39 @@ final class VideoMailbox: @unchecked Sendable {
             if done { return }
             if let nextScene, !peer.send(nextScene) { return }
             if let nextClip, !peer.send(nextClip) { return }
-            if let id = nextID, let capture {
-                // A whole frame every 10 s while the window changes, should the host ever have
+            if let id = nextID, let entry {
+                // A whole frame every 5 min while the window changes, should the host ever have
                 // missed a region.
                 let regions = partial && Date().timeIntervalSince(full) < 300
-                let parts = FrameEncoder.encode(id, capture, sent: &previous, partial: regions)
+                let parts = FrameEncoder.encode(id, entry.capture, sent: &previous, partial: regions)
                 condition.lock()
-                if allowed[id] != nil {
+                let stillValid = !ended && allowed[id] == entry.token
+                if stillValid {
                     sent[id] = previous
                     if parts?.first?.first == UInt8(ascii: "F") { lastFull[id] = Date() }
                 }
                 condition.unlock()
-                if let parts, !peer.send(parts) { return }
-                if parts != nil { lastSent = clock.now }
+                if stillValid, let parts {
+                    if !peer.send(parts) { return }
+                    lastSent = clock.now
+                    condition.lock()
+                    lastActivity = lastSent
+                    condition.unlock()
+                }
             }
-            if nextScene != nil || nextClip != nil || nextNotice != nil { lastSent = clock.now }
+            if nextScene != nil || nextClip != nil || nextNotice != nil {
+                lastSent = clock.now
+                condition.lock()
+                lastActivity = lastSent
+                condition.unlock()
+            }
+            if peer.isClosedByPeer() { return }
             if clock.now - lastSent >= .seconds(1) {
                 if !peer.send("K") { return }
                 lastSent = clock.now
+                condition.lock()
+                lastActivity = lastSent
+                condition.unlock()
             }
         }
     }

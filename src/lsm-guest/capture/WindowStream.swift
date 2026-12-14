@@ -54,19 +54,27 @@ enum FrameEncoder {
     // nil for a capture equal to what the host has: nothing to send.
     static func encode(_ id: CGWindowID, _ capture: Capture, sent: inout Data?, partial: Bool) -> [Data]? {
         let buffer = capture.buffer
-        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return [] }
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return [] }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
         let w = capture.width, h = capture.height, stride = CVPixelBufferGetBytesPerRow(buffer)
         if partial, var previous = sent, previous.count == w * h * 4 {
-            // Exact duplicate frame early-out: one vectorized memcmp catches static frames in <0.2ms.
-            if stride == w * 4 {
-                let identical = previous.withUnsafeBytes { old in
-                    guard let oldBase = old.baseAddress else { return false }
-                    return memcmp(base, oldBase, w * h * 4) == 0
+            // Exact duplicate frame early-out: single memcmp when tightly packed,
+            // row-wise memcmp fallback when stride != w * 4 (e.g. odd tiled widths).
+            let identical = previous.withUnsafeBytes { old -> Bool in
+                guard let oldBase = old.baseAddress else { return false }
+                let rowBytes = w * 4
+                if stride == rowBytes {
+                    return memcmp(base, oldBase, rowBytes * h) == 0
                 }
-                if identical { return nil }
+                for y in 0..<h {
+                    if memcmp(base.advanced(by: y * stride), oldBase.advanced(by: y * rowBytes), rowBytes) != 0 {
+                        return false
+                    }
+                }
+                return true
             }
+            if identical { return nil }
             // Fast 4-row scroll probe: during full-page scrolling/video, >50% of the window changed;
             // skip the full 32x32 tile scan and encode one full frame directly.
             let likelyFull: Bool = (h >= 128) && previous.withUnsafeBytes { old in
@@ -88,13 +96,14 @@ enum FrameEncoder {
                 if regions.isEmpty { return nil }
                 let area = regions.reduce(0) { $0 + Int($1.width * $1.height) }
                 if area * 2 <= w * h {
-                var out = [Data("R \(id) \(w) \(h) \(regions.count)\n".utf8)]
-                for r in regions {
-                    let rows = copy(base, stride: stride, r, into: &previous, width: w)
-                    let (codec, bytes) = compress(rows)
-                    out.append(Data("\(Int(r.minX)) \(Int(r.minY)) \(Int(r.width)) \(Int(r.height)) \(codec) \(bytes.count)\n".utf8))
-                    out.append(bytes)
-                }
+                    sent = nil // drop second reference so copy-on-write mutates `previous` in place (zero 8MB alloc)
+                    var out = [Data("R \(id) \(w) \(h) \(regions.count)\n".utf8)]
+                    for r in regions {
+                        let rows = copy(base, stride: stride, r, into: &previous, width: w)
+                        let (codec, bytes) = compress(rows)
+                        out.append(Data("\(Int(r.minX)) \(Int(r.minY)) \(Int(r.width)) \(Int(r.height)) \(codec) \(bytes.count)\n".utf8))
+                        out.append(bytes)
+                    }
                     sent = previous
                     return out
                 }

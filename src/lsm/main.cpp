@@ -20,6 +20,7 @@
 #include "util.hpp"
 
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -153,10 +154,29 @@ std::string wait_for_capture(Streamer& st, int attempts) {
 
 // The running session's control socket: one line per request ("open <app>"), one line back.
 void serve(Streamer& st, SdlPresenter& view, int lsock) {
+    struct Client {
+        std::thread t;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::vector<Client> clients;
+    auto reap_done = [&] {
+        for (auto it = clients.begin(); it != clients.end();) {
+            if (it->done->load()) {
+                if (it->t.joinable()) it->t.join();
+                it = clients.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
     for (;;) {
         int c = accept4(lsock, nullptr, nullptr, SOCK_CLOEXEC);
-        if (c < 0) return;
-        std::thread([&st, &view, c] {
+        reap_done();
+        if (c < 0) break;
+        timeval tv{5, 0};
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        clients.push_back({std::thread([&st, &view, c, done] {
             std::string req;
             char buf[4096];
             ssize_t n;
@@ -181,8 +201,11 @@ void serve(Streamer& st, SdlPresenter& view, int lsock) {
             ssize_t w = write(c, reply.data(), reply.size());
             (void)w;
             close(c);
-        }).detach();
+            done->store(true);
+        }), done});
     }
+    for (auto& cl : clients)
+        if (cl.t.joinable()) cl.t.join();
 }
 
 int listen_control() {
@@ -270,9 +293,9 @@ int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_
     log_line("lsm", "waiting for macOS (first start can take a minute); Ctrl+C to quit (the runtime keeps running)");
     view.loop();
     if (ls >= 0) { shutdown(ls, SHUT_RDWR); close(ls); }
+    st.stop();
     if (srv.joinable()) srv.join();
     unlink(session_socket().c_str());
-    st.stop();
     if (launch.joinable()) launch.join();
     return 0;
 }
@@ -710,33 +733,83 @@ int main(int argc, char** argv) {
     }
     if (cmd == "config") return cmd_config(rest);
     if (cmd == "mount") {
+        if (rest.size() > 1 || (!rest.empty() && (rest[0].empty() || rest[0][0] == '-'))) {
+            std::cerr << "Usage: lsm mount [dir]\n";
+            return 2;
+        }
         const std::string target = rest.empty() ? (std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/MacHome") : rest[0];
         if (!ensure_running() || !ssh_ready(15000)) return 1;
         std::error_code ec;
         fs::create_directories(target, ec);
+        if (run({"mountpoint", "-q", target}, nullptr, 3000) == 0) {
+            std::cout << "already mounted at " << target << "\n";
+            return 0;
+        }
         // Clean up any stale FUSE mount before remounting.
-        run({"fusermount3", "-uz", target}, nullptr, 3000);
-        const std::string key = lsm_root() + "/guest/id_ed25519";
-        int rc = run({"sshfs", "-o",
-                      "IdentityFile=" + key + ",StrictHostKeyChecking=no,UserKnownHostsFile=/dev/null,reconnect,ServerAliveInterval=15,cache=yes,kernel_cache,compression=no",
-                      "-p", std::to_string(kSshPort), "wsm@127.0.0.1:/Users/wsm", target}, nullptr, 15000);
-        if (rc == 0) std::cout << "mounted macOS home at " << target << "\n";
-        return rc;
+        run({"fusermount3", "-u", target}, nullptr, 3000);
+        const std::string key = guest_key();
+        std::string out;
+        int rc = run({"sshfs",
+                      "-o", "IdentityFile=" + key,
+                      "-o", "StrictHostKeyChecking=no",
+                      "-o", "UserKnownHostsFile=/dev/null",
+                      "-o", "reconnect,ServerAliveInterval=15,cache=yes,kernel_cache,compression=no",
+                      "-p", std::to_string(kSshPort), "wsm@127.0.0.1:/Users/wsm", target}, &out, 15000);
+        if (rc == 0) {
+            std::cout << "mounted macOS home at " << target << "\n";
+        } else {
+            if (!out.empty()) std::cerr << out << (out.back() == '\n' ? "" : "\n");
+            else if (rc < 0) std::cerr << "sshfs is not installed; install sshfs or run lsm prepare\n";
+            else std::cerr << "sshfs failed with exit " << rc << "\n";
+        }
+        return rc == 0 ? 0 : 1;
     }
     if (cmd == "unmount") {
+        if (rest.size() > 1 || (!rest.empty() && (rest[0].empty() || rest[0][0] == '-'))) {
+            std::cerr << "Usage: lsm unmount [dir]\n";
+            return 2;
+        }
         const std::string target = rest.empty() ? (std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/MacHome") : rest[0];
-        int rc = run({"fusermount3", "-uz", target}, nullptr, 5000);
+        if (run({"mountpoint", "-q", target}, nullptr, 3000) != 0) {
+            std::cerr << target << " is not mounted\n";
+            return 1;
+        }
+        std::string out;
+        int rc = run({"fusermount3", "-u", target}, &out, 5000);
+        if (rc != 0) {
+            out.clear();
+            rc = run({"fusermount3", "-uz", target}, &out, 5000);
+        }
         if (rc == 0) std::cout << "unmounted " << target << "\n";
-        return rc;
+        else if (!out.empty()) std::cerr << out << (out.back() == '\n' ? "" : "\n");
+        return rc == 0 ? 0 : 1;
     }
     if (cmd == "bench") {
+        if (rest.size() > 2 ||
+            std::any_of(rest.begin(), rest.end(), [](const std::string& a) { return a.empty() || a[0] == '-'; })) {
+            std::cerr << "Usage: lsm bench [bundle] [keys]\n";
+            return 2;
+        }
         const std::string bundle = rest.size() >= 1 ? rest[0] : "at.studio.AsideBrowser";
         const std::string keys = rest.size() >= 2 ? rest[1] : "20";
+        if (!std::all_of(keys.begin(), keys.end(), [](unsigned char c) { return std::isdigit(c); }) ||
+            std::atoi(keys.c_str()) <= 0) {
+            std::cerr << "Usage: lsm bench [bundle] [keys]\n";
+            return 2;
+        }
         const std::string bin = fs::exists(fs::path(argv[0]).parent_path() / "lsm-session-bench")
             ? (fs::path(argv[0]).parent_path() / "lsm-session-bench").string() : "lsm-session-bench";
         std::string r;
-        request("quit", r);
-        sleep_ms(300);
+        session_request("quit", r, 2000);
+        const auto deadline = now_ms() + 5000;
+        while (session_request("status", r, 250)) {
+            if (now_ms() >= deadline) {
+                std::cerr << "The LSM window session did not close before benchmark start.\n";
+                return 1;
+            }
+            r.clear();
+            sleep_ms(50);
+        }
         return run({bin, bundle, keys}, nullptr, 120000, [](const std::string& l) { std::cout << l << "\n"; });
     }
     if (cmd == "disconnect") { std::string r; request("quit", r); return 0; }
