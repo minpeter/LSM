@@ -413,7 +413,9 @@ final class WindowScene {
         let focused = nodes[reported]?.kind == .overlay ? nodes[reported]?.parent ?? reported : reported
         guard focused != 0 else { return false }
         if focused == wid { return true }
-        return (node.kind == .menu || node.kind == .suggestion || node.modal) && anchored(wid, to: focused)
+        if (node.kind == .menu || node.kind == .suggestion || node.modal) && anchored(wid, to: focused) { return true }
+        if node.kind == .menu, let f = nodes[focused], f.kind == .menu, anchored(focused, to: wid) { return true }
+        return false
     }
 
     func point(_ wid: CGWindowID, x: Int, y: Int) -> CGPoint? {

@@ -193,9 +193,21 @@ bool Streamer::keyboard_target(uint32_t wid) const {
     uint32_t current = wid;
     for (int depth = 0; depth < 16; ++depth) {
         auto node = wins_.find(current);
-        if (node == wins_.end() || !node->second.parent) return false;
+        if (node == wins_.end() || !node->second.parent) break;
         if (node->second.parent == focus) return true;
         current = node->second.parent;
+    }
+    if (g.kind == WindowKind::Menu) {
+        auto fit = wins_.find(focus);
+        if (fit != wins_.end() && fit->second.kind == WindowKind::Menu) {
+            uint32_t cur = focus;
+            for (int depth = 0; depth < 16; ++depth) {
+                auto node = wins_.find(cur);
+                if (node == wins_.end() || !node->second.parent) break;
+                if (node->second.parent == wid) return true;
+                cur = node->second.parent;
+            }
+        }
     }
     return false;
 }

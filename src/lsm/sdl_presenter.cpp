@@ -444,7 +444,7 @@ void SdlPresenter::redraw(HostWin& hw) {
     if (hw.g.independent) {
         std::vector<const HostWin*> layers;
         for (const auto& [id, layer] : wins_)
-            if (layer.inline_root == hw.g.wid && layer.tex &&
+            if (layer.inline_root == hw.g.wid && !layer.dismissed && layer.tex &&
                 layer.frame_w == layer.g.w && layer.frame_h == layer.g.h) layers.push_back(&layer);
         std::sort(layers.begin(), layers.end(), [](const HostWin* a, const HostWin* b) { return a->g.z < b->g.z; });
         const double sx = dst.w / hw.g.w, sy = dst.h / hw.g.h;
@@ -893,7 +893,7 @@ bool SdlPresenter::pointer_target(uint32_t& wid, double& x, double& y) const {
     int hit_z = -1;
     double hit_x = x, hit_y = y;
     for (const auto& [id, layer] : wins_) {
-        if (layer.inline_root != wid || !layer.tex || layer.g.z < hit_z ||
+        if (layer.inline_root != wid || layer.dismissed || !layer.tex || layer.g.z < hit_z ||
             layer.g.kind == WindowKind::Tooltip || layer.g.kind == WindowKind::Overlay ||
             layer.frame_w != layer.g.w || layer.frame_h != layer.g.h) continue;
         double lx = x, ly = y;
@@ -934,16 +934,30 @@ void SdlPresenter::flush_resizes() {
 
 void SdlPresenter::dismiss_outside(uint32_t wid) {
     if (streamer_->mode() != CaptureMode::Independent) return;
+    std::set<uint32_t> redraw_roots;
     for (auto& [id, hw] : wins_) {
-        if (!hw.shown || hw.dismissed || !hw.popup || hw.g.kind == WindowKind::Tooltip) continue;
+        const bool is_menu = hw.g.kind == WindowKind::Menu || hw.g.kind == WindowKind::Suggestion;
+        if (!hw.shown || hw.dismissed || (!hw.popup && !(hw.inline_root && is_menu)) ||
+            hw.g.kind == WindowKind::Tooltip) continue;
         auto target = wins_.find(wid);
         while (target != wins_.end() && target->first != id && target->second.parent)
             target = wins_.find(target->second.parent);
         if (target != wins_.end() && target->first == id) continue;
+        // Also keep parent menu alive when clicking its descendant menu (already covered by walk above)
+        // or when clicking a sibling/ancestor menu in the same stack.
+        if (auto t = wins_.find(wid); t != wins_.end() && t->second.g.kind == WindowKind::Menu) {
+            auto up = wins_.find(id);
+            while (up != wins_.end() && up->first != wid && up->second.parent)
+                up = wins_.find(up->second.parent);
+            if (up != wins_.end() && up->first == wid) continue;
+        }
         hw.dismissed = true;
         streamer_->dismiss_popup(id);
-        SDL_HideWindow(hw.win);
+        if (hw.win) SDL_HideWindow(hw.win);
+        else if (hw.inline_root) redraw_roots.insert(hw.inline_root);
     }
+    for (uint32_t r : redraw_roots)
+        if (auto it = wins_.find(r); it != wins_.end()) redraw(it->second);
 }
 
 // The pointer over the traffic lights' pill shows their glyphs; leaving it hides them again.
