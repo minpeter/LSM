@@ -159,16 +159,63 @@ final class Connection: @unchecked Sendable {
         }
     }
 
-    // Coalesce multi-part frame headers and dirty-rect payloads into a single socket write
-    // so an entire region update crosses vhost-vsock in one syscall instead of up to 33.
+    // Scatter-gather multi-part frame headers and dirty-rect payloads directly over vhost-vsock
+    // via POSIX writev() without copying megabytes into an intermediate combined Data buffer.
     func send(_ parts: [Data]) -> Bool {
         guard !parts.isEmpty else { return true }
         if parts.count == 1 { return send(parts[0]) }
-        let total = parts.reduce(0) { $0 + $1.count }
-        var combined = Data()
-        combined.reserveCapacity(total)
-        for part in parts { combined.append(part) }
-        return send(combined)
+        let nonEmpty = parts.filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty else { return true }
+        // Fast path: chunk into batches <= 64 iovecs (frames have <= 33 parts, IOV_MAX = 1024).
+        var index = 0
+        while index < nonEmpty.count {
+            let end = min(index + 64, nonEmpty.count)
+            let slice = Array(nonEmpty[index..<end])
+            if !sendBatchWritev(slice) { return false }
+            index = end
+        }
+        return true
+    }
+
+    private func sendBatchWritev(_ batch: [Data]) -> Bool {
+        var iovs = [iovec]()
+        iovs.reserveCapacity(batch.count)
+        return withPinnedBases(batch, iovs: &iovs, idx: 0)
+    }
+
+    private func withPinnedBases(_ batch: [Data], iovs: inout [iovec], idx: Int) -> Bool {
+        if idx == batch.count {
+            var start = 0
+            while start < iovs.count {
+                let count = Int32(iovs.count - start)
+                let written = iovs.withUnsafeMutableBufferPointer { buf in
+                    writev(fd, buf.baseAddress!.advanced(by: start), count)
+                }
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                guard written > 0 else { return false }
+                var remaining = written
+                while start < iovs.count && remaining > 0 {
+                    let len = iovs[start].iov_len
+                    if remaining >= len {
+                        remaining -= len
+                        start += 1
+                    } else {
+                        iovs[start].iov_base = iovs[start].iov_base!.advanced(by: remaining)
+                        iovs[start].iov_len = len - remaining
+                        remaining = 0
+                    }
+                }
+            }
+            return true
+        }
+        return batch[idx].withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            iovs.append(iovec(iov_base: UnsafeMutableRawPointer(mutating: base), iov_len: raw.count))
+            return withPinnedBases(batch, iovs: &iovs, idx: idx + 1)
+        }
     }
 }
 
@@ -197,6 +244,8 @@ final class VideoMailbox: @unchecked Sendable {
     }
     private var scene: String?
     private var clipboard: String?
+    private var clipboardImage: Data?
+    private var cursorShape: String?
     private var notice: String?
     private var ended = false
 
@@ -232,6 +281,24 @@ final class VideoMailbox: @unchecked Sendable {
         condition.lock()
         if !ended {
             clipboard = line
+            condition.signal()
+        }
+        condition.unlock()
+    }
+
+    func copyImage(_ png: Data) {
+        condition.lock()
+        if !ended {
+            clipboardImage = png
+            condition.signal()
+        }
+        condition.unlock()
+    }
+
+    func cursor(_ line: String) {
+        condition.lock()
+        if !ended {
+            cursorShape = line
             condition.signal()
         }
         condition.unlock()
@@ -282,6 +349,8 @@ final class VideoMailbox: @unchecked Sendable {
         allowed.removeAll()
         scene = nil
         clipboard = nil
+        clipboardImage = nil
+        cursorShape = nil
         notice = nil
         activePeer = peerRef
         peerRef = nil
@@ -303,6 +372,7 @@ final class VideoMailbox: @unchecked Sendable {
         // proactively (even before encoding bursts) so keepalives are never starved.
         let tlog = Logger(subsystem: "org.lsm.capture", category: "transport")
         let clock = ContinuousClock()
+        let workspace = FrameEncoder.Workspace()
         var lastSent = clock.now
         func touchSent() {
             lastSent = clock.now
@@ -312,15 +382,20 @@ final class VideoMailbox: @unchecked Sendable {
         }
         while true {
             condition.lock()
-            if !ended, scene == nil, clipboard == nil, notice == nil, order.isEmpty {
+            if !ended, scene == nil, clipboard == nil, clipboardImage == nil,
+               cursorShape == nil, notice == nil, order.isEmpty {
                 _ = condition.wait(until: Date(timeIntervalSinceNow: 0.25))
             }
             let done = ended
             let nextScene = scene
             let nextClip = clipboard
+            let nextClipImage = clipboardImage
+            let nextCursor = cursorShape
             let nextNotice = notice
             scene = nil
             clipboard = nil
+            clipboardImage = nil
+            cursorShape = nil
             notice = nil
             let nextID = order.isEmpty ? nil : order.removeFirst()
             let entry = nextID.flatMap { frames.removeValue(forKey: $0) }
@@ -336,8 +411,17 @@ final class VideoMailbox: @unchecked Sendable {
                 if !peer.send(nextScene) { tlog.warning("video writer exit: scene send failed errno=\(errno)"); return }
                 touchSent()
             }
+            if let nextCursor {
+                if !peer.send(nextCursor) { tlog.warning("video writer exit: cursor send failed errno=\(errno)"); return }
+                touchSent()
+            }
             if let nextClip {
                 if !peer.send(nextClip) { tlog.warning("video writer exit: clip send failed errno=\(errno)"); return }
+                touchSent()
+            }
+            if let nextClipImage {
+                let header = Data("CI \(nextClipImage.count)\n".utf8)
+                if !peer.send([header, nextClipImage]) { tlog.warning("video writer exit: clip image send failed errno=\(errno)"); return }
                 touchSent()
             }
             if clock.now - lastSent >= .seconds(1) {
@@ -349,7 +433,7 @@ final class VideoMailbox: @unchecked Sendable {
                 // missed a region.
                 let periodicFull = partial && Date().timeIntervalSince(full) >= 300
                 let regions = partial && !periodicFull
-                let encoded = FrameEncoder.encode(id, entry.capture, sent: &previous, partial: regions)
+                let encoded = FrameEncoder.encode(id, entry.capture, sent: &previous, partial: regions, workspace: workspace)
                 condition.lock()
                 let stillValid = !ended && allowed[id] == entry.token
                 if stillValid {

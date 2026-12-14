@@ -375,6 +375,101 @@ int main() {
               "composite_bgra_straight premultiplies straight-alpha ARGB over BGRA");
     }
 
+    // 12. Phase 5: partial wl_shm dirty-rect blit, union, and intersection helpers.
+    {
+        check(rects_intersect({0, 0, 10, 10}, {9, 9, 5, 5}), "overlapping rects intersect");
+        check(!rects_intersect({0, 0, 10, 10}, {10, 0, 5, 5}), "touching edges do not intersect");
+
+        const auto merged = union_dirty_rects({{-5, -5, 20, 20}}, {{2, 2, 5, 5}, {30, 30, 50, 50}}, 40, 40);
+        check(merged.size() == 2 &&
+              merged[0].x == 0 && merged[0].y == 0 && merged[0].w == 15 && merged[0].h == 15 &&
+              merged[1].x == 30 && merged[1].y == 30 && merged[1].w == 10 && merged[1].h == 10,
+              "union_dirty_rects clips to bounds and deduplicates contained rects");
+
+        // 4x4 frame: copy only (1,1,2,2) dirty rect, verify outside pixels untouched
+        std::vector<uint8_t> src(4 * 4 * 4, 0xAA);
+        std::vector<uint8_t> dst(4 * 4 * 4, 0x11);
+        blit_bgra_rects(dst.data(), 4, 4, src.data(), 4, 4, {{1, 1, 2, 2}});
+        bool ok_partial = true;
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                const bool inside = x >= 1 && x < 3 && y >= 1 && y < 3;
+                const uint8_t want = inside ? 0xAA : 0x11;
+                if (dst[(size_t(y) * 4 + x) * 4] != want) ok_partial = false;
+            }
+        }
+        check(ok_partial, "blit_bgra_rects copies strictly the dirty rects without touching outside pixels");
+    }
+
+    // 13. Phase 5: CGEventPost key-repeat wire format.
+    check(format_guest_key(67, "backspace", true, true) == "evkey 67 backspace 1 1",
+          "key-repeat appends 4th token 1 on down+repeat");
+    check(format_guest_key(67, "backspace", true, false) == "evkey 67 backspace 1",
+          "non-repeat down omits 4th token");
+    check(format_guest_key(67, "backspace", false, true) == "evkey 67 backspace 0",
+          "key-up never appends repeat token");
+
+    // 14. Phase 5: idle auto-pause predicate invariants.
+    check(!should_idle_pause(0, false, true, false, 0, 500000, 0), "idle_pause_secs=0 disables auto-pause");
+    check(!should_idle_pause(60, true, true, false, 0, 500000, 0), "already paused does not re-trigger");
+    check(!should_idle_pause(60, false, false, false, 0, 500000, 0), "not watching does not pause");
+    check(!should_idle_pause(60, false, true, true, 0, 500000, 0), "opening apps suppresses auto-pause");
+    check(!should_idle_pause(60, false, true, false, 1, 500000, 0), "visible windows suppress auto-pause");
+    check(!should_idle_pause(60, false, true, false, 0, 69999, 10000), "does not pause before timeout");
+    check(should_idle_pause(60, false, true, false, 0, 70000, 10000), "pauses once idle >= N seconds with 0 windows");
+
+    // 15. Phase 5: cursor shape mapping & clipboard PNG header parsing.
+    check(cursor_shape_to_sdl("arrow") == SDL_SYSTEM_CURSOR_DEFAULT &&
+          cursor_shape_to_sdl("ibeam") == SDL_SYSTEM_CURSOR_TEXT &&
+          cursor_shape_to_sdl("pointer") == SDL_SYSTEM_CURSOR_POINTER &&
+          cursor_shape_to_sdl("ew") == SDL_SYSTEM_CURSOR_EW_RESIZE &&
+          cursor_shape_to_sdl("ns") == SDL_SYSTEM_CURSOR_NS_RESIZE &&
+          cursor_shape_to_sdl("nwse") == SDL_SYSTEM_CURSOR_NWSE_RESIZE &&
+          cursor_shape_to_sdl("nesw") == SDL_SYSTEM_CURSOR_NESW_RESIZE &&
+          cursor_shape_to_sdl("crosshair") == SDL_SYSTEM_CURSOR_CROSSHAIR &&
+          cursor_shape_to_sdl("not-allowed") == SDL_SYSTEM_CURSOR_NOT_ALLOWED &&
+          cursor_shape_to_sdl("grab") == SDL_SYSTEM_CURSOR_MOVE &&
+          cursor_shape_to_sdl("unknown") == SDL_SYSTEM_CURSOR_DEFAULT,
+          "cursor_shape_to_sdl maps all 10 macOS cursor shapes cleanly");
+
+    {
+        size_t sz = 0;
+        check(parse_clipboard_image_header("CI 4096", sz) && sz == 4096,
+              "parse_clipboard_image_header parses valid CI header");
+        check(!parse_clipboard_image_header("CI 0", sz) &&
+              !parse_clipboard_image_header("CI 20000000", sz) &&
+              !parse_clipboard_image_header("CI 100 extra", sz) &&
+              !parse_clipboard_image_header("C 100", sz),
+              "parse_clipboard_image_header rejects zero, >16MiB, or malformed headers");
+    }
+
+    // 16. Wayland wl_shm opaque-region computation: shrinks on pillarbox and clears when transparent.
+    {
+        // Full 1:1 opaque 945x1034 window -> (18, 18, 909, 998)
+        std::vector<uint8_t> full_buf(size_t(945) * 1034 * 4, 255);
+        const PixelRect r1 = compute_opaque_rect(true, 945, 1034, 945, 1034, SDL_FRect{0, 0, 945, 1034}, full_buf.data());
+        check(r1.x == 18 && r1.y == 18 && r1.w == 909 && r1.h == 998,
+              "1:1 opaque normal window sets 18px-inset opaque rect");
+
+        // Pillarbox: 885x1034 guest centered inside 946x1034 surface (x=30..915 opaque, margins alpha=0)
+        std::vector<uint8_t> pbox(size_t(946) * 1034 * 4, 0);
+        for (int y = 0; y < 1034; ++y)
+            for (int x = 30; x < 915; ++x)
+                pbox[(size_t(y) * 946 + size_t(x)) * 4 + 3] = 255;
+        const PixelRect r2 = compute_opaque_rect(true, 946, 1034, 946, 1034, SDL_FRect{30, 0, 885, 1034}, pbox.data());
+        check(r2.x == 48 && r2.y == 18 && r2.w == 849 && r2.h == 998,
+              "pillarboxed window shrinks opaque rect strictly inside dst so sidebars stay transparent");
+
+        // Transparent frame clears opaque rect to empty (triggers wl_surface_set_opaque_region(surf, nullptr))
+        std::vector<uint8_t> empty_buf(size_t(200) * 200 * 4, 0);
+        const PixelRect r3 = compute_opaque_rect(true, 200, 200, 200, 200, SDL_FRect{0, 0, 200, 200}, empty_buf.data());
+        check(r3.w == 0 && r3.h == 0, "transparent buffer returns empty opaque rect");
+
+        // Non-normal popup window never sets opaque region
+        const PixelRect r4 = compute_opaque_rect(false, 945, 1034, 945, 1034, SDL_FRect{0, 0, 945, 1034}, full_buf.data());
+        check(r4.w == 0 && r4.h == 0, "popup/menu windows return empty opaque rect");
+    }
+
     std::cout << "host_invariants: all checks passed\n";
     return 0;
 }

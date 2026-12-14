@@ -1,6 +1,8 @@
 #include "streamer.hpp"
 #include "qmp.hpp"
 
+#include <lz4.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -47,8 +49,24 @@ std::string format_guest_move(uint32_t wid, int x, int y) {
     return "move " + std::to_string(wid) + " " + std::to_string(x) + " " + std::to_string(y);
 }
 
-std::string format_guest_key(uint32_t wid, const std::string& qcode, bool down) {
-    return "evkey " + std::to_string(wid) + " " + qcode + " " + (down ? "1" : "0");
+std::string format_guest_key(uint32_t wid, const std::string& qcode, bool down, bool repeat) {
+    return "evkey " + std::to_string(wid) + " " + qcode + " " + (down ? "1" : "0") + (down && repeat ? " 1" : "");
+}
+
+bool parse_clipboard_image_header(const std::string& line, size_t& size_out) {
+    std::istringstream in(line);
+    std::string tag, tail;
+    size_t sz = 0;
+    if (!(in >> tag >> sz) || in >> tail || tag != "CI" || sz == 0 || sz > 16u * 1024u * 1024u)
+        return false;
+    size_out = sz;
+    return true;
+}
+
+bool should_idle_pause(int idle_pause_secs, bool vm_paused, bool watching, bool opening_apps,
+                       size_t visible_windows, int64_t now_ms, int64_t last_visible_ms) {
+    if (idle_pause_secs <= 0 || vm_paused || !watching || opening_apps || visible_windows > 0) return false;
+    return now_ms - last_visible_ms >= int64_t(idle_pause_secs) * 1000;
 }
 
 bool should_use_guest_key(const std::string& qcode, bool guest_events_supported, int protocol) {
@@ -87,11 +105,38 @@ void Streamer::independent_watch() {
     // LSM_PROTOCOL=1 behaves like LSM before protocol 2 (for comparisons).
     const int newest = env("PROTOCOL") == "1" ? 1 : 2;
     int version = newest;
+    auto decode_frame_view = [](const CaptureFrame& hdr, std::string_view view, std::vector<uint8_t>& pixels) {
+        if (view.size() != hdr.size) return false;
+        const size_t raw = size_t(hdr.w) * size_t(hdr.h) * 4;
+        pixels.resize(raw);
+        if (!hdr.compressed) {
+            std::memcpy(pixels.data(), view.data(), raw);
+            return true;
+        }
+        return LZ4_decompress_safe(view.data(), reinterpret_cast<char*>(pixels.data()),
+                                   static_cast<int>(hdr.size), static_cast<int>(raw)) == static_cast<int>(raw);
+    };
+    auto decode_region_view = [](const CaptureRegion& reg, std::string_view view, uint8_t* out) {
+        if (view.size() != reg.size) return false;
+        const int raw = reg.w * reg.h * 4;
+        if (!reg.compressed) {
+            std::memcpy(out, view.data(), reg.size);
+            return true;
+        }
+        return LZ4_decompress_safe(view.data(), reinterpret_cast<char*>(out),
+                                   static_cast<int>(reg.size), raw) == raw;
+    };
+
     while (running()) {
+        if (vm_paused_.load()) {
+            std::unique_lock lk(pause_mu_);
+            pause_cv_.wait(lk, [&] { return !vm_paused_.load() || !running(); });
+            continue;
+        }
         CaptureConnection video;
         std::string line, error;
         bool rejected = false;
-        if (video.connect(ssh_port_, true, version, running_, line) && line == "H 1") {
+        if (video.connect(ssh_port_, true, version, capture_active_, line) && line == "H 1") {
             protocol_.store(version);
             guest_events_supported_.store(version >= 2 && env("GUEST_EVENTS") != "0");
             watching_.store(true);
@@ -99,7 +144,7 @@ void Streamer::independent_watch() {
                                                       "independent window capture connected (older LSMCapture: run lsm capture-setup)") +
                            (video.over_vsock() ? " over vsock" : " over SSH"));
             after_connect();
-            while (running() && video.line(line, running_, 10000, 2'000'000)) {
+            while (capture_active_.load() && video.line(line, capture_active_, 10000, 2'000'000)) {
                 if (line == "K") continue;
                 if (line.starts_with("S ")) {
                     int w = 0, h = 0;
@@ -113,6 +158,8 @@ void Streamer::independent_watch() {
                     apply_window_list(line.substr(2));
                 } else if (line.starts_with("P ")) {
                     try { focus_.store(static_cast<uint32_t>(std::stoul(line.substr(2)))); } catch (...) { focus_.store(0); }
+                } else if (line.starts_with("M ")) {
+                    out_.set_cursor(line.substr(2));
                 } else if (line.starts_with("C ")) {
                     auto clip = b64_decode(line.substr(2));
                     {
@@ -121,17 +168,32 @@ void Streamer::independent_watch() {
                         last_clip_ = clip;
                     }
                     out_.guest_clipboard(clip);
+                } else if (line.starts_with("CI ")) {
+                    size_t png_size = 0;
+                    std::string png;
+                    if (!parse_clipboard_image_header(line, png_size) ||
+                        !video.payload(png, png_size, capture_active_, 5000)) {
+                        error = "invalid clipboard image; reconnecting";
+                        break;
+                    }
+                    {
+                        std::lock_guard lock(clip_mu_);
+                        if (png == last_clip_png_) continue;
+                        last_clip_png_ = png;
+                    }
+                    out_.guest_clipboard_png(png);
                 } else if (line.starts_with("D ")) {
                     log_line("capture", line.substr(2));
                 } else if (line.starts_with("F ")) {
                     CaptureFrame header;
-                    std::string bytes;
+                    std::string_view view;
                     std::vector<uint8_t> pixels;
-                    if (!header.parse(line) || !video.payload(bytes, header.size, running_, 5000) ||
-                        !header.decode(bytes, pixels)) {
+                    if (!header.parse(line) || !video.payload_view(view, header.size, capture_active_, 5000) ||
+                        !decode_frame_view(header, view, pixels)) {
                         error = "invalid independent frame; reconnecting";
                         break;
                     }
+                    video.consume(header.size);
                     Win window;
                     if (!lookup(header.wid, window)) continue;
                     if (window.normal()) keep_title_rows(header.wid, header.w, header.h, pixels.data(), 0, 0, header.w, header.h);
@@ -142,22 +204,24 @@ void Streamer::independent_watch() {
                     }
                     out_.present(header.wid, header.w, header.h, std::move(pixels));
                 } else if (line.starts_with("R ")) {
-                    // Changed regions only: each is decoded into one buffer, rect after rect.
+                    // Changed regions only: zero-copy decode directly from the receive buffer.
                     RegionFrame frame;
                     if (!frame.parse(line)) { error = "invalid region frame (" + line.substr(0, 60) + "); reconnecting"; break; }
                     std::vector<PixelRect> rects;
+                    rects.reserve(static_cast<size_t>(frame.count));
                     std::vector<uint8_t> pixels;
-                    std::string bytes;
                     for (int i = 0; i < frame.count && error.empty(); ++i) {
                         CaptureRegion region;
-                        if (!video.line(line, running_, 5000, 256) || !region.parse(line, frame.w, frame.h) ||
-                            !video.payload(bytes, region.size, running_, 5000)) {
+                        std::string_view view;
+                        if (!video.line(line, capture_active_, 5000, 256) || !region.parse(line, frame.w, frame.h) ||
+                            !video.payload_view(view, region.size, capture_active_, 5000)) {
                             error = "invalid region; reconnecting";
                             break;
                         }
                         const size_t at = pixels.size();
                         pixels.resize(at + size_t(region.w) * region.h * 4);
-                        if (!region.decode(bytes, pixels.data() + at)) { error = "invalid region data; reconnecting"; break; }
+                        if (!decode_region_view(region, view, pixels.data() + at)) { error = "invalid region data; reconnecting"; break; }
+                        video.consume(region.size);
                         rects.push_back({region.x, region.y, region.w, region.h});
                     }
                     if (!error.empty()) break;
@@ -183,6 +247,12 @@ void Streamer::independent_watch() {
             protocol_.store(0);
             focus_.store(0);
             apply_window_list(kDisconnected);
+            if (vm_paused_.load()) {
+                capture_status("macOS VM paused while idle");
+                continue;
+            }
+        } else if (vm_paused_.load()) {
+            continue;
         } else if (line.starts_with("E ")) {
             error = line.substr(2);
             // The previous session's writer may still be shutting down after disconnect.
@@ -193,10 +263,10 @@ void Streamer::independent_watch() {
             continue;
         }
         version = newest;
-        if (running()) {
+        if (running() && !vm_paused_.load()) {
             capture_status(error.empty() ? "LSMCapture is unavailable; retrying independent capture" : error, rejected);
             // Short: while macOS boots, every try fails within milliseconds.
-            for (int i = 0; i < 3 && running(); ++i) sleep_ms(100);
+            for (int i = 0; i < 3 && running() && !vm_paused_.load(); ++i) sleep_ms(100);
         }
     }
 }
@@ -421,11 +491,22 @@ void Streamer::independent_input() {
     };
 
     while (running()) {
+        if (vm_paused_.load()) {
+            drop_relay();
+            keys.clear();
+            key_down_ms.clear();
+            buttons.clear();
+            button_down_ms.clear();
+            std::unique_lock plk(pause_mu_);
+            pause_cv_.wait(plk, [&] { return !vm_paused_.load() || !running(); });
+            continue;
+        }
         Input event{Input::Release};
         {
             std::unique_lock lock(in_mu_);
-            in_cv_.wait_for(lock, std::chrono::milliseconds(200), [&] { return !target_q_.empty() || !running(); });
+            in_cv_.wait_for(lock, std::chrono::milliseconds(200), [&] { return !target_q_.empty() || !running() || vm_paused_.load(); });
             if (!running()) break;
+            if (vm_paused_.load()) continue;
             if (target_q_.empty()) {
                 if (!watching()) { lock.unlock(); drop_relay(); release(); }
                 continue;
@@ -467,11 +548,11 @@ void Streamer::independent_input() {
             if (event.down) {
                 if (!relay && watching() && protocol_.load() >= 2) ensure_relay();
                 if (should_use_guest_key(event.code, guest_events_supported_.load(), protocol_.load())) {
-                    std::string reply = request(format_guest_key(event.wid, event.code, true));
-                    if (reply == "NO" && event.wid == last_focus_wid && now_ms() - last_focus_ms < 500) {
+                    std::string reply = request(format_guest_key(event.wid, event.code, true, event.repeat));
+                    if (!event.repeat && reply == "NO" && event.wid == last_focus_wid && now_ms() - last_focus_ms < 500) {
                         for (int i = 0; i < 4 && reply == "NO" && watching(); ++i) {
                             sleep_ms(20);
-                            reply = request(format_guest_key(event.wid, event.code, true));
+                            reply = request(format_guest_key(event.wid, event.code, true, false));
                         }
                     }
                     const auto action = classify_guest_key_reply(reply);
@@ -479,8 +560,11 @@ void Streamer::independent_input() {
                         guest_keys.insert(event.code);
                         continue;
                     }
-                    if (action == GuestReplyAction::Reject) continue;
-                    // FallbackQmp ("SEC" / disconnect): fall through to QMP HID.
+                    if (action == GuestReplyAction::Reject || event.repeat) continue;
+                    // FallbackQmp ("SEC" / disconnect on initial down): fall through to QMP HID.
+                } else if (event.repeat) {
+                    // QMP USB HID auto-repeats natively in macOS IOHIDSystem; never re-press on repeat.
+                    continue;
                 }
                 bool allowed = keyboard_target(event.wid);
                 if (allowed) {

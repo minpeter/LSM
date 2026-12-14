@@ -15,7 +15,8 @@ cmake --build "$REPO_DIR/build" -j"$(nproc)"
 ctest --test-dir "$REPO_DIR/build" --output-on-failure
 cmake --install "$REPO_DIR/build"
 
-echo "[3/5] Running fast prebuilt Reims & host setup (udmabuf, sysctl, hyprland.lua)..."
+echo "[3/5] Running fast prebuilt Reims & host setup (udmabuf, sysctl, hyprland.lua, vsock mount)..."
+install -Dm755 "$REPO_DIR/scripts/lsm-vsock-sftp" "$HOME/.local/share/lsm/lsm-vsock-sftp"
 lsm prepare
 
 echo "[4/5] Applying optimal Omarchy 4.6 LSM defaults..."

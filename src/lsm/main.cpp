@@ -94,6 +94,19 @@ CaptureMode configured_capture_mode() {
     return setting("capture-mode") == "independent" ? CaptureMode::Independent : CaptureMode::DesktopCrop;
 }
 
+int configured_idle_pause_secs() {
+    std::string raw = env("IDLE_PAUSE_SECS");
+    if (raw.empty()) raw = setting("idle-pause");
+    if (raw.empty()) return 0;
+    try {
+        size_t pos = 0;
+        const int v = std::stoi(raw, &pos);
+        return (pos == raw.size() && v >= 0) ? v : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
 void apply_profile(CaptureMode mode = configured_capture_mode(), bool update_resolution = true) {
     const std::string d = vm_dir(kVm);
     if (update_resolution) {
@@ -160,7 +173,8 @@ bool ensure_running(CaptureMode mode = configured_capture_mode()) {
         // restarting an already-running VM.
         apply_profile(mode, false);
         std::string r;
-        QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);   // paused: resume
+        if (!session_request("wake", r, 2000))
+            QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);   // paused: resume
     }
     return true;
 }
@@ -208,8 +222,11 @@ void serve(Streamer& st, SdlPresenter& view, int lsock) {
             while (!req.empty() && (req.back() == '\n' || req.back() == '\r')) req.pop_back();
             std::string reply;
             if (req.rfind("open ", 0) == 0) {
+                st.wake_vm();
                 auto err = wait_for_capture(st, 600);
                 reply = err.empty() && st.launch_app(req.substr(5), err) ? "ok" : "error " + err;
+            } else if (req == "wake") {
+                reply = st.wake_vm() ? "ok" : "error could not resume macOS";
             } else if (req == "status") {
                 reply = st.debug_json();
             } else if (req == "quit") {
@@ -263,8 +280,22 @@ int cmd_pause() {
     return 0;
 }
 
+int cmd_wake() {
+    std::string reply;
+    if (request("wake", reply)) {
+        std::cout << reply << "\n";
+        return reply == "ok" ? 0 : 1;
+    }
+    if (!QmpClient(vm_dir(kVm) + "/qmp.sock").execute(R"({"execute":"cont"})", reply)) {
+        std::cerr << "Could not resume macOS. Is the runtime running?\n";
+        return 1;
+    }
+    std::cout << "ok\n";
+    return 0;
+}
+
 int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_capture_mode(),
-            bool explicit_mode = false) {
+            bool explicit_mode = false, int idle_pause_secs = configured_idle_pause_secs()) {
     std::string reply;
     if (request("status", reply)) {
         if (explicit_mode && reply.find(mode == CaptureMode::Independent ? "\"capture\":\"independent\"" :
@@ -272,7 +303,11 @@ int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_
             std::cerr << "A session is already running with a different capture mode. Run lsm disconnect, then start the new session.\n";
             return 1;
         }
-        // Already running: hand the apps to that session.
+        // Already running: wake if idle-paused, then hand any apps to that session.
+        if (reply.find("\"paused\":true") != std::string::npos) {
+            std::string wr;
+            request("wake", wr);
+        }
         for (auto& a : apps) { reply.clear(); request("open " + a, reply); std::cout << a << ": " << reply << "\n"; }
         return 0;
     }
@@ -287,6 +322,10 @@ int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_
     std::string err;
     if (!view.init(err)) { std::cerr << "SDL: " << err << "\n"; return 1; }
     Streamer st(view, kVm, kSshPort, mode);
+    if (idle_pause_secs > 0) {
+        st.set_idle_pause_secs(idle_pause_secs);
+        log_line("lsm", "idle auto-pause enabled (" + std::to_string(idle_pause_secs) + "s with no visible windows)");
+    }
     view.attach(&st);
     st.start(apps);
     int ls = listen_control();
@@ -439,6 +478,8 @@ int cmd_apps(const std::vector<std::string>& rest) {
     if (refresh) {
         std::string err;
         if (!runtime_running()) { std::cerr << "macOS isn't running; start it with: lsm run\n"; return 1; }
+        std::string wr;
+        if (!request("wake", wr)) QmpClient(vm_dir(kVm) + "/qmp.sock").execute(R"({"execute":"cont"})", wr);
         if (!refresh_catalog(apps, err)) { std::cerr << "Couldn't list the apps: " << err << "\n"; return 1; }
         update_entries(d, apps);
     } else if (apps.empty()) {
@@ -592,6 +633,9 @@ int cmd_config(const std::vector<std::string>& rest) {
         {"preload-apps", {"3", "0", "1", "2", "4", "5", "6", "7", "8", "9"},
          "how many of the Mac apps opened last to start hidden when the window session connects,\n"
          "    so opening them takes a fraction of a second. 0 turns it off. Costs memory in macOS."},
+        {"idle-pause", {"0", "60", "120", "180", "300"},
+         "seconds with no visible Mac windows before auto-pausing the VM to 0% CPU (0 disables).\n"
+         "    Wakes transparently in <1s on lsm open/wake/run. Override via --idle-pause-secs or $LSM_IDLE_PAUSE_SECS."},
         {"start-at-login", {"no", "yes"},
          "yes: start macOS when you log in, so Mac apps open in seconds. Apps set to open at login\n"
          "    (lsm app <bundle> login on) start macOS anyway."},
@@ -676,10 +720,13 @@ int main(int argc, char** argv) {
     for (const char* bare : {"doctor", "status", "pause", "stop", "integration", "disconnect"})
         if (cmd == bare && !rest.empty()) { usage(); return 2; }
     if (cmd == "doctor") return cmd_doctor();
-    if (cmd == "prepare" && rest.empty()) {
+    if (cmd == "prepare" && (rest.empty() || (rest.size() == 1 && rest[0] == "--upgrade"))) {
         const std::string script = prepare_script();
         if (script.empty()) { std::cerr << "lsm-prepare.sh is missing. Reinstall LSM.\n"; return 1; }
-        execl("/bin/bash", "bash", script.c_str(), static_cast<char*>(nullptr));
+        if (rest.size() == 1)
+            execl("/bin/bash", "bash", script.c_str(), rest[0].c_str(), static_cast<char*>(nullptr));
+        else
+            execl("/bin/bash", "bash", script.c_str(), static_cast<char*>(nullptr));
         std::perror("bash");
         return 1;
     }
@@ -717,12 +764,30 @@ int main(int argc, char** argv) {
     if (cmd == "run") {
         CaptureMode mode = configured_capture_mode();
         bool explicit_mode = false;
-        if (!rest.empty() && (rest.front() == "--independent" || rest.front() == "--desktop-crop")) {
-            mode = rest.front() == "--independent" ? CaptureMode::Independent : CaptureMode::DesktopCrop;
-            explicit_mode = true;
-            rest.erase(rest.begin());
+        int idle_pause_secs = configured_idle_pause_secs();
+        while (!rest.empty() && rest.front().starts_with("--")) {
+            const std::string flag = rest.front();
+            if (flag == "--independent" || flag == "--desktop-crop") {
+                mode = flag == "--independent" ? CaptureMode::Independent : CaptureMode::DesktopCrop;
+                explicit_mode = true;
+                rest.erase(rest.begin());
+            } else if (flag == "--idle-pause-secs" && rest.size() >= 2) {
+                try { idle_pause_secs = std::max(0, std::stoi(rest[1])); } catch (...) {
+                    std::cerr << "Invalid --idle-pause-secs value: " << rest[1] << "\n";
+                    return 2;
+                }
+                rest.erase(rest.begin(), rest.begin() + 2);
+            } else if (flag.starts_with("--idle-pause-secs=")) {
+                try { idle_pause_secs = std::max(0, std::stoi(flag.substr(18))); } catch (...) {
+                    std::cerr << "Invalid --idle-pause-secs value: " << flag.substr(18) << "\n";
+                    return 2;
+                }
+                rest.erase(rest.begin());
+            } else {
+                break;
+            }
         }
-        return cmd_run(rest, mode, explicit_mode);
+        return cmd_run(rest, mode, explicit_mode, idle_pause_secs);
     }
     if (cmd == "capture-setup" && rest.empty()) {
         if (!ensure_running() || !ssh_ready(30000)) return 1;
@@ -736,6 +801,9 @@ int main(int argc, char** argv) {
     if (cmd == "integration") return cmd_integration();
     if (cmd == "status") { std::string r; if (!request("status", r)) { std::cout << "no session\n"; return 1; } std::cout << r << "\n"; return 0; }
     if (cmd == "shell") {
+        std::string wr;
+        if (!request("wake", wr) && vm_running())
+            QmpClient(vm_dir(kVm) + "/qmp.sock").execute(R"({"execute":"cont"})", wr);
         auto a = ssh_argv(kSshPort);
         a.insert(a.begin() + 1, "-t");
         std::string c;
@@ -764,14 +832,8 @@ int main(int argc, char** argv) {
         }
         // Clean up any stale FUSE mount before remounting.
         run({"fusermount3", "-u", target}, nullptr, 3000);
-        const std::string key = guest_key();
         std::string out;
-        int rc = run({"sshfs",
-                      "-o", "IdentityFile=" + key,
-                      "-o", "StrictHostKeyChecking=no",
-                      "-o", "UserKnownHostsFile=/dev/null",
-                      "-o", "reconnect,ServerAliveInterval=15,cache=yes,kernel_cache,compression=no",
-                      "-p", std::to_string(kSshPort), "wsm@127.0.0.1:/Users/wsm", target}, &out, 15000);
+        int rc = run(sshfs_mount_argv(kVm, target, kSshPort), &out, 15000);
         if (rc == 0) {
             std::cout << "mounted macOS home at " << target << "\n";
         } else {
@@ -831,6 +893,7 @@ int main(int argc, char** argv) {
     }
     if (cmd == "disconnect") { std::string r; request("quit", r); return 0; }
     if (cmd == "pause") return cmd_pause();
+    if (cmd == "wake" && rest.empty()) return cmd_wake();
     if (cmd == "stop") {
         std::string r;
         request("quit", r);   // close the window session first

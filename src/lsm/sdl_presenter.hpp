@@ -34,6 +34,8 @@ public:
     void present(uint32_t wid, int w, int h, std::vector<uint8_t>&& px) override;
     void present_rects(uint32_t wid, int w, int h, std::vector<PixelRect>&& rects, std::vector<uint8_t>&& px) override;
     void guest_clipboard(const std::string& text) override;
+    void guest_clipboard_png(const std::string& png) override;
+    void set_cursor(const std::string& shape) override;
     void arranged(uint32_t wid, bool fits) override;
 
     // Main thread: handles SDL events and queued work until quit() or a signal.
@@ -76,7 +78,7 @@ private:
         bool no_fit = false;         // tiling mode: macOS kept its own size once; don't float it again
     };
     struct Op {
-        enum Kind { Upsert, Destroy, Present, Clip, Addr, Fit, Floating } kind = Upsert;
+        enum Kind { Upsert, Destroy, Present, Clip, ClipPng, Cursor, Addr, Fit, Floating } kind = Upsert;
         GuestWindow g;
         double scale = 1;
         uint32_t wid = 0;
@@ -101,7 +103,7 @@ private:
     InlineRect inline_rect(const HostWin& hw) const;
     std::pair<int, int> popup_position(const HostWin& parent, const GuestWindow& popup, double scale) const;
     void flush_resizes();
-    void redraw(HostWin& hw);
+    void redraw(HostWin& hw, const std::vector<PixelRect>* dirty = nullptr);
     void draw_traffic_lights(HostWin& hw, const SDL_FRect& dst);
     void set_lights_hot(uint32_t wid, float x, float y);
     void resize(HostWin& hw, int w, int h);
@@ -128,9 +130,9 @@ private:
     std::map<uint32_t, Op> pending_windows_, pending_frames_;            // by guest window id
     std::map<SDL_WindowID, uint32_t> by_sdl_;     // SDL window -> guest window id
     std::mutex clip_mu_;
-    std::string last_clip_;                        // last synced clipboard text (either direction)
+    std::string last_clip_, last_clip_png_;        // last synced clipboard text / PNG (either direction)
     std::condition_variable wl_clip_cv_;
-    std::optional<std::string> wl_clip_pending_;
+    std::optional<std::pair<std::string, std::string>> wl_clip_pending_;  // {mime, data}
     bool wl_clip_stop_ = false;
     bool has_wl_copy_ = false;
     bool has_wl_paste_ = false;
@@ -157,7 +159,10 @@ private:
     struct WlShmGlobals;
     std::unique_ptr<WlShmGlobals> wl_shm_;
     bool ensure_wl_shm(SDL_Window* win);
-    void redraw_wl_shm(HostWin& hw);
+    void redraw_wl_shm(HostWin& hw, const std::vector<PixelRect>* dirty = nullptr);
+    void apply_cursor(const std::string& shape);
+    std::map<SDL_SystemCursor, SDL_Cursor*> cursors_;
+    SDL_SystemCursor current_cursor_ = SDL_SYSTEM_CURSOR_DEFAULT;
     std::mutex tile_mu_;
     std::condition_variable tile_cv_;
     bool tile_kick_ = false, tile_stop_ = false;
@@ -189,5 +194,13 @@ void composite_bgra_straight(uint8_t* dst, int dst_w, int dst_h, int ox, int oy,
                              const uint32_t* src, int src_w, int src_h);
 void composite_bgra_premul(uint8_t* dst, int dst_w, int dst_h, const SDL_FRect& dst_rect,
                            const uint8_t* src, int src_w, int src_h);
+bool rects_intersect(const PixelRect& a, const PixelRect& b);
+std::vector<PixelRect> union_dirty_rects(const std::vector<PixelRect>& a, const std::vector<PixelRect>& b,
+                                         int max_w, int max_h);
+void blit_bgra_rects(uint8_t* dst, int dst_w, int dst_h, const uint8_t* src, int src_w, int src_h,
+                     const std::vector<PixelRect>& rects);
+SDL_SystemCursor cursor_shape_to_sdl(const std::string& shape);
+PixelRect compute_opaque_rect(bool is_normal, int win_w, int win_h, int pw, int ph,
+                              const SDL_FRect& dst, const uint8_t* bgra_mem);
 
 } // namespace lsm::lnx

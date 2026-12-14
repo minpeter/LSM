@@ -7,41 +7,81 @@ import os
 import ScreenCaptureKit
 
 final class WindowOutput: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
-    let id: CGWindowID
-    let token: UUID
-    let mailbox: VideoMailbox
-    private let failure: @Sendable (CGWindowID, UUID, any Error) -> Void
-    private let frameCounter = OSAllocatedUnfairLock(initialState: 0)
-
-    var streamFrames: Int {
-        frameCounter.withLock { $0 }
+    private struct Target {
+        var id: CGWindowID
+        var token: UUID
+        var mailbox: VideoMailbox?
+        var active: Bool
+        var streamFrames: Int
+        var onFirstFrame: (@Sendable () -> Void)?
     }
 
-    init(id: CGWindowID, token: UUID, mailbox: VideoMailbox,
-         failure: @escaping @Sendable (CGWindowID, UUID, any Error) -> Void) {
-        self.id = id
-        self.token = token
-        self.mailbox = mailbox
+    private let state: OSAllocatedUnfairLock<Target>
+    private let failure: @Sendable (CGWindowID, UUID, Bool, any Error) -> Void
+
+    var streamFrames: Int {
+        state.withLock { $0.streamFrames }
+    }
+
+    init(id: CGWindowID, token: UUID, mailbox: VideoMailbox?,
+         active: Bool = true,
+         onFirstFrame: (@Sendable () -> Void)? = nil,
+         failure: @escaping @Sendable (CGWindowID, UUID, Bool, any Error) -> Void) {
+        self.state = OSAllocatedUnfairLock(initialState: Target(
+            id: id, token: token, mailbox: mailbox, active: active,
+            streamFrames: 0, onFirstFrame: onFirstFrame))
         self.failure = failure
     }
 
+    func rebind(id: CGWindowID, token: UUID, mailbox: VideoMailbox,
+                onFirstFrame: (@Sendable () -> Void)? = nil) {
+        state.withLock { s in
+            s.id = id
+            s.token = token
+            s.mailbox = mailbox
+            s.active = true
+            s.streamFrames = 0
+            s.onFirstFrame = onFirstFrame
+        }
+    }
+
+    func park() {
+        state.withLock { s in
+            s.active = false
+            s.mailbox = nil
+            s.onFirstFrame = nil
+            s.streamFrames = 0
+        }
+    }
+
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        failure(id, token, error)
+        let snap = state.withLock { ($0.id, $0.token, $0.active) }
+        failure(snap.0, snap.1, snap.2, error)
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, sample.isValid,
-              let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+        guard type == .screen, sample.isValid else { return }
+        let snap = state.withLock { ($0.active, $0.streamFrames) }
+        guard snap.0 else { return }
+        guard let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                           as? [[SCStreamFrameInfo: Any]])?.first,
               let status = info[.status] as? Int,
               (status == SCFrameStatus.complete.rawValue ||
-               (frameCounter.withLock { $0 == 0 } && status == SCFrameStatus.started.rawValue)),
+               (snap.1 == 0 && status == SCFrameStatus.started.rawValue)),
               let pixels = sample.imageBuffer,
               CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_32BGRA else { return }
         let w = CVPixelBufferGetWidth(pixels), h = CVPixelBufferGetHeight(pixels)
         guard (1...4096).contains(w), (1...4096).contains(h) else { return }
-        frameCounter.withLock { $0 += 1 }
-        mailbox.push(Capture(buffer: pixels), id: id, token: token)
+        let delivery: (CGWindowID, UUID, VideoMailbox?, (@Sendable () -> Void)?) = state.withLock { s in
+            guard s.active else { return (0, UUID(), nil, nil) }
+            s.streamFrames += 1
+            let cb = s.onFirstFrame
+            s.onFirstFrame = nil
+            return (s.id, s.token, s.mailbox, cb)
+        }
+        guard let mailbox = delivery.2 else { return }
+        delivery.3?()
+        mailbox.push(Capture(buffer: pixels), id: delivery.0, token: delivery.1)
     }
 
     static func pixelBuffer(from image: CGImage) -> CVPixelBuffer? {
@@ -82,8 +122,26 @@ struct Capture: @unchecked Sendable {
 enum FrameEncoder {
     static let tile = 32
 
+    // Reusable per-writer-thread buffers to eliminate per-frame LZ4 scratch (~64KB) and
+    // multi-megabyte temporary encode buffer allocations.
+    final class Workspace {
+        let scratch: UnsafeMutableRawPointer?
+        var lz4Out: [UInt8] = []
+        var regionScratch: [UInt8] = []
+
+        init() {
+            let size = compression_encode_scratch_buffer_size(COMPRESSION_LZ4_RAW)
+            scratch = size > 0 ? UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 64) : nil
+        }
+
+        deinit {
+            scratch?.deallocate()
+        }
+    }
+
     // nil for a capture equal to what the host has: nothing to send.
-    static func encode(_ id: CGWindowID, _ capture: Capture, sent: inout Data?, partial: Bool) -> (parts: [Data], changedPixels: Int)? {
+    static func encode(_ id: CGWindowID, _ capture: Capture, sent: inout Data?, partial: Bool,
+                       workspace: Workspace) -> (parts: [Data], changedPixels: Int)? {
         let buffer = capture.buffer
         guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
@@ -106,32 +164,22 @@ enum FrameEncoder {
                 return true
             }
             if identical { return nil }
-            // Fast 4-row scroll probe: during full-page scrolling/video, >50% of the window changed;
-            // skip the full 32x32 tile scan and encode one full frame directly.
-            let likelyFull: Bool = (h >= 128) && previous.withUnsafeBytes { old in
-                guard let oldBase = old.baseAddress else { return false }
-                var changedProbes = 0
-                for k in 1...4 {
-                    let py = (h * k) / 5
-                    if memcmp(base.advanced(by: py * stride), oldBase.advanced(by: py * w * 4), w * 4) != 0 {
-                        changedProbes += 1
-                    }
-                }
-                return changedProbes == 4
+            // Tile-level diff with >70% dirty early-bailout (replaces the old 4-row full-width
+            // probe that falsely triggered full 8MB frames on 2px vertical scrollbar motion).
+            let rawRegions = previous.withUnsafeBytes { old in
+                changes(UnsafeRawPointer(base), stride: stride, old.baseAddress!, width: w, height: h)
             }
-            if !likelyFull {
-                let regions = previous.withUnsafeBytes { old in
-                    coalesce(changes(UnsafeRawPointer(base), stride: stride, old.baseAddress!, width: w, height: h),
-                             width: w, height: h)
-                }
+            if let rawRegions {
+                let regions = coalesce(rawRegions, width: w, height: h)
                 if regions.isEmpty { return nil }
                 let area = regions.reduce(0) { $0 + Int($1.width * $1.height) }
                 if area * 2 <= w * h {
                     sent = nil // drop second reference so copy-on-write mutates `previous` in place (zero 8MB alloc)
                     var out = [Data("R \(id) \(w) \(h) \(regions.count)\n".utf8)]
+                    out.reserveCapacity(1 + regions.count * 2)
                     for r in regions {
-                        let rows = copy(base, stride: stride, r, into: &previous, width: w)
-                        let (codec, bytes) = compress(rows)
+                        let byteCount = copy(base, stride: stride, r, into: &previous, width: w, scratch: &workspace.regionScratch)
+                        let (codec, bytes) = compress(workspace.regionScratch, count: byteCount, workspace: workspace)
                         out.append(Data("\(Int(r.minX)) \(Int(r.minY)) \(Int(r.width)) \(Int(r.height)) \(codec) \(bytes.count)\n".utf8))
                         out.append(bytes)
                     }
@@ -141,23 +189,27 @@ enum FrameEncoder {
             }
         }
         var frame = (sent?.count == w * h * 4) ? sent! : Data(count: w * h * 4)
-        sent = nil // drop second reference so copy-on-write mutates in place (zero 8MB alloc)
+        sent = nil // drop second reference so copy-on-write mutates `previous` in place (zero 8MB alloc)
         frame.withUnsafeMutableBytes { dst in
             guard let out = dst.baseAddress else { return }
             if stride == w * 4 { out.copyMemory(from: base, byteCount: w * h * 4); return }
             for row in 0..<h { out.advanced(by: row * w * 4).copyMemory(from: base.advanced(by: row * stride), byteCount: w * 4) }
         }
         sent = frame
-        let (codec, bytes) = compress(frame)
+        let (codec, bytes) = compress(frame, workspace: workspace)
         return ([Data("F \(id) \(w) \(h) \(codec) \(bytes.count)\n".utf8), bytes], w * h)
     }
 
     // Tiles of `tile` x `tile` pixels that differ, joined along each band of tiles and then
-    // with the same run in the band below.
-    static func changes(_ base: UnsafeRawPointer, stride: Int, _ old: UnsafeRawPointer, width w: Int, height h: Int) -> [CGRect] {
+    // with the same run in the band below. Returns nil if >70% of tiles are dirty so the caller
+    // falls straight through to a full frame without coalescing overhead.
+    static func changes(_ base: UnsafeRawPointer, stride: Int, _ old: UnsafeRawPointer, width w: Int, height h: Int) -> [CGRect]? {
         let cols = (w + tile - 1) / tile, rows = (h + tile - 1) / tile
-        var dirty = [Bool](repeating: false, count: cols * rows)
+        let totalTiles = cols * rows
+        let bailoutTiles = (totalTiles * 7) / 10
+        var dirty = [Bool](repeating: false, count: totalTiles)
         var bandDirtyCount = [Int](repeating: 0, count: rows)
+        var dirtyTileCount = 0
         for y in 0..<h {
             let ty = y / tile
             if bandDirtyCount[ty] == cols { continue }
@@ -169,6 +221,8 @@ enum FrameEncoder {
                 if memcmp(now.advanced(by: x * 4), was.advanced(by: x * 4), min(tile, w - x) * 4) != 0 {
                     dirty[band + tx] = true
                     bandDirtyCount[ty] += 1
+                    dirtyTileCount += 1
+                    if dirtyTileCount > bailoutTiles { return nil }
                 }
             }
         }
@@ -215,37 +269,53 @@ enum FrameEncoder {
         return out
     }
 
-    // The region's rows, tightly packed; also written into `frame` (w pixels wide) at its place.
-    static func copy(_ base: UnsafeMutableRawPointer, stride: Int, _ r: CGRect, into frame: inout Data, width w: Int) -> Data {
+    // Copy the region's rows tightly packed into reusable `scratch` and update `frame` in place.
+    static func copy(_ base: UnsafeMutableRawPointer, stride: Int, _ r: CGRect,
+                     into frame: inout Data, width w: Int, scratch: inout [UInt8]) -> Int {
         let x = Int(r.minX), y = Int(r.minY), rw = Int(r.width), rh = Int(r.height)
-        var rows = Data(count: rw * rh * 4)
-        rows.withUnsafeMutableBytes { dst in
+        let total = rw * rh * 4
+        if scratch.count < total { scratch = [UInt8](repeating: 0, count: total) }
+        scratch.withUnsafeMutableBytes { dst in
             frame.withUnsafeMutableBytes { whole in
                 guard let out = dst.baseAddress, let all = whole.baseAddress else { return }
+                let rowBytes = rw * 4
                 for row in 0..<rh {
                     let src = base.advanced(by: (y + row) * stride + x * 4)
-                    out.advanced(by: row * rw * 4).copyMemory(from: src, byteCount: rw * 4)
-                    all.advanced(by: ((y + row) * w + x) * 4).copyMemory(from: src, byteCount: rw * 4)
+                    out.advanced(by: row * rowBytes).copyMemory(from: src, byteCount: rowBytes)
+                    all.advanced(by: ((y + row) * w + x) * 4).copyMemory(from: src, byteCount: rowBytes)
                 }
             }
         }
-        return rows
+        return total
     }
 
-    // LZ4, or the bytes as they are when they don't compress.
-    static func compress(_ raw: Data) -> (Int, Data) {
-        let size = raw.count
-        var packed = Data(count: size)
-        let count = packed.withUnsafeMutableBytes { dst in
-            raw.withUnsafeBytes { src -> Int in
-                guard let out = dst.bindMemory(to: UInt8.self).baseAddress,
-                      let input = src.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return compression_encode_buffer(out, size, input, size, nil, COMPRESSION_LZ4_RAW)
+    // LZ4 with reusable scratch & output buffers, or raw bytes if incompressible.
+    static func compress(_ raw: [UInt8], count size: Int, workspace: Workspace) -> (Int, Data) {
+        if workspace.lz4Out.count < size { workspace.lz4Out = [UInt8](repeating: 0, count: size) }
+        let compressed = workspace.lz4Out.withUnsafeMutableBufferPointer { dst in
+            raw.withUnsafeBufferPointer { src -> Int in
+                guard let out = dst.baseAddress, let input = src.baseAddress else { return 0 }
+                return compression_encode_buffer(out, size, input, size, workspace.scratch, COMPRESSION_LZ4_RAW)
             }
         }
-        if count > 0 && count < size {
-            packed.count = count
-            return (1, packed)
+        if compressed > 0 && compressed < size {
+            return (1, Data(workspace.lz4Out[0..<compressed]))
+        }
+        return (0, Data(raw[0..<size]))
+    }
+
+    static func compress(_ raw: Data, workspace: Workspace) -> (Int, Data) {
+        let size = raw.count
+        if workspace.lz4Out.count < size { workspace.lz4Out = [UInt8](repeating: 0, count: size) }
+        let compressed = workspace.lz4Out.withUnsafeMutableBufferPointer { dst in
+            raw.withUnsafeBytes { src -> Int in
+                guard let out = dst.baseAddress,
+                      let input = src.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_encode_buffer(out, size, input, size, workspace.scratch, COMPRESSION_LZ4_RAW)
+            }
+        }
+        if compressed > 0 && compressed < size {
+            return (1, Data(workspace.lz4Out[0..<compressed]))
         }
         return (0, raw)
     }

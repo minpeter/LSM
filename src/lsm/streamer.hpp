@@ -82,6 +82,8 @@ public:
         (void)wid; (void)w; (void)h; (void)rects; (void)px;
     }
     virtual void guest_clipboard(const std::string& text) = 0;
+    virtual void guest_clipboard_png(const std::string& png) { (void)png; }
+    virtual void set_cursor(const std::string& shape) { (void)shape; }
     // Tiling: Streamer::arrange finished. fits is false when the window kept a size of its own
     // (fixed-size windows like Calculator, or a minimum size larger than the tile).
     virtual void arranged(uint32_t wid, bool fits) { (void)wid; (void)fits; }
@@ -102,7 +104,7 @@ public:
     void mouse_move(uint32_t wid, double lx, double ly);
     void mouse_button(uint32_t wid, double lx, double ly, int button, bool down);   // 0 left 1 right 2 middle
     void scroll(uint32_t wid, double lx, double ly, double dy, double dx);
-    void key(uint32_t wid, const std::string& qcode, bool down);
+    void key(uint32_t wid, const std::string& qcode, bool down, bool repeat = false);
     void release_input();
     void dismiss_popup(uint32_t wid);
     void focus(uint32_t wid);
@@ -122,6 +124,11 @@ public:
 
     bool launch_app(const std::string& bundle_or_path, std::string& err);
     void set_guest_clipboard(const std::string& text);
+    void set_guest_clipboard_png(const std::string& png);
+    void set_idle_pause_secs(int secs);
+    bool wake_vm();
+    bool paused() const { return vm_paused_.load(); }
+    bool guest_events_active() const { return mode_ == CaptureMode::Independent && protocol_.load() >= 2 && guest_events_supported_.load(); }
     // Runs a command in the runtime (as wsm) over a fresh SSH connection.
     int guest_exec(const std::string& command, std::string* out = nullptr, int64_t timeout_ms = 60000) const;
     // Fast path: the persistent shell session.
@@ -159,6 +166,7 @@ private:
         std::string code{};
         int count = 0;
         int dx_px = 0, dy_px = 0;
+        bool repeat = false;
     };
 
     void watch_loop();
@@ -170,6 +178,7 @@ private:
     void vnc_loop();
     void input_loop();
     void clip_loop();
+    void idle_loop();
     void apply_window_list(const std::string& list);
     void arrange_loop();
     void drag(int x0, int y0, int x1, int y1);
@@ -196,7 +205,12 @@ private:
     const CaptureMode mode_;
     std::vector<std::string> startup_apps_;
 
-    std::atomic<bool> running_{false}, watching_{false}, vnc_live_{false};
+    std::atomic<bool> running_{false}, capture_active_{false}, watching_{false}, vnc_live_{false};
+    std::atomic<bool> vm_paused_{false};
+    std::atomic<int> idle_pause_secs_{0};
+    std::atomic<int64_t> last_visible_ms_{0};
+    std::mutex pause_mu_;
+    std::condition_variable pause_cv_;
     std::atomic<bool> opening_apps_{false};
     std::atomic<int64_t> last_input_ms_{0}, stack_changed_ms_{0};
     std::atomic<double> scale_{1.0};
@@ -233,8 +247,9 @@ private:
     Proc sh_;                                 // persistent ssh + zsh -s
     std::mutex clip_mu_;
     std::condition_variable clip_cv_;
-    std::string last_clip_;
-    std::optional<std::string> pending_clip_;
+    struct PendingClip { bool is_png = false; std::string data; };
+    std::string last_clip_, last_clip_png_;
+    std::optional<PendingClip> pending_clip_;
     std::atomic<int> clip_pid_{-1};
     std::atomic<int> watch_pid_{-1};
     std::atomic<int64_t> last_raise_ms_{0};
@@ -248,7 +263,7 @@ private:
     std::map<uint32_t, int64_t> uncovered_ms_; // tiling: last raise per window
     std::atomic<bool> arranging_{false};      // a corner drag is running: host pointer input waits
 
-    std::thread watch_t_, capture_t_, vnc_t_, input_t_, arrange_t_, profile_t_, clip_t_;
+    std::thread watch_t_, capture_t_, vnc_t_, input_t_, arrange_t_, profile_t_, clip_t_, idle_t_;
 };
 
 // Converts an SDL float wheel delta into pixel scroll delta for guest CGEventPost smooth scrolling.
@@ -259,9 +274,12 @@ enum class GuestReplyAction { Done, FallbackQmp, Reject };
 std::string format_guest_scroll(uint32_t wid, int x, int y, int dx_px, int dy_px);
 std::string format_guest_button(uint32_t wid, int x, int y, int button, bool down);
 std::string format_guest_move(uint32_t wid, int x, int y);
-std::string format_guest_key(uint32_t wid, const std::string& qcode, bool down);
+std::string format_guest_key(uint32_t wid, const std::string& qcode, bool down, bool repeat = false);
 bool should_use_guest_key(const std::string& qcode, bool guest_events_supported, int protocol);
 GuestReplyAction classify_guest_key_reply(const std::string& reply);
 GuestReplyAction classify_guest_pointer_reply(const std::string& reply);
+bool parse_clipboard_image_header(const std::string& line, size_t& size_out);
+bool should_idle_pause(int idle_pause_secs, bool vm_paused, bool watching, bool opening_apps,
+                       size_t visible_windows, int64_t now_ms, int64_t last_visible_ms);
 
 } // namespace lsm::lnx

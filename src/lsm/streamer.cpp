@@ -199,10 +199,14 @@ Streamer::~Streamer() { stop(); }
 
 void Streamer::start(const std::vector<std::string>& apps) {
     if (running_.exchange(true)) return;
+    vm_paused_.store(false);
+    capture_active_.store(true);
+    last_visible_ms_.store(now_ms());
     startup_apps_ = apps;
     opening_apps_.store(!apps.empty());
     fs::create_directories(root_ + "/tmp");
     clip_t_ = std::thread(&Streamer::clip_loop, this);
+    idle_t_ = std::thread(&Streamer::idle_loop, this);
     if (mode_ == CaptureMode::Independent) {
         watch_t_ = std::thread(&Streamer::independent_watch, this);
         input_t_ = std::thread(&Streamer::independent_input, this);
@@ -222,15 +226,18 @@ void Streamer::initial_launch_complete() {
 
 void Streamer::stop() {
     if (!running_.exchange(false)) return;
+    capture_active_.store(false);
+    vm_paused_.store(false);
     initial_launch_complete();
     if (int p = watch_pid_.load(); p > 0) ::kill(p, SIGTERM);
     if (int p = clip_pid_.load(); p > 0) ::kill(p, SIGTERM);
     if (int s = vnc_sock_.load(); s >= 0) shutdown(s, SHUT_RDWR);
+    pause_cv_.notify_all();
     in_cv_.notify_all();
     cap_cv_.notify_all();
     ar_cv_.notify_all();
     clip_cv_.notify_all();
-    for (auto* t : {&watch_t_, &capture_t_, &vnc_t_, &input_t_, &arrange_t_, &clip_t_})
+    for (auto* t : {&idle_t_, &watch_t_, &capture_t_, &vnc_t_, &input_t_, &arrange_t_, &clip_t_})
         if (t->joinable()) t->join();
     if (profile_t_.joinable()) profile_t_.join();
     std::lock_guard<std::mutex> lk(sh_mu_);
@@ -286,25 +293,87 @@ int Streamer::quick(const std::string& command, std::string* out, int64_t timeou
     return -1;
 }
 
+void Streamer::set_idle_pause_secs(int secs) {
+    idle_pause_secs_.store(std::max(0, secs));
+    last_visible_ms_.store(now_ms());
+    pause_cv_.notify_all();
+}
+
+bool Streamer::wake_vm() {
+    last_visible_ms_.store(now_ms());
+    const bool was_paused = vm_paused_.exchange(false);
+    std::string r;
+    const bool ok = QmpClient(vm_dir_ + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);
+    if (was_paused) {
+        capture_active_.store(running_.load());
+        pause_cv_.notify_all();
+        in_cv_.notify_all();
+        log_line("lsm", "resumed macOS VM");
+    }
+    return ok;
+}
+
+void Streamer::idle_loop() {
+    while (running_.load()) {
+        {
+            std::unique_lock<std::mutex> lk(pause_mu_);
+            pause_cv_.wait_for(lk, std::chrono::seconds(1), [&] { return !running_.load(); });
+        }
+        if (!running_.load()) break;
+        const size_t visible = window_count();
+        const int64_t now = now_ms();
+        if (visible > 0 || opening_apps_.load()) {
+            last_visible_ms_.store(now);
+            continue;
+        }
+        const int limit = idle_pause_secs_.load();
+        if (!should_idle_pause(limit, vm_paused_.load(), watching_.load(), opening_apps_.load(),
+                               visible, now, last_visible_ms_.load())) {
+            continue;
+        }
+        vm_paused_.store(true);
+        capture_active_.store(false);
+        in_cv_.notify_all();
+        cap_cv_.notify_all();
+        clip_cv_.notify_all();
+        // Let video and relay connections close cleanly before freezing guest vCPUs.
+        for (int i = 0; i < 30 && watching_.load() && running_.load(); ++i) sleep_ms(20);
+        if (!running_.load() || !vm_paused_.load()) continue;
+        std::string r;
+        if (QmpClient(vm_dir_ + "/qmp.sock").execute("{\"execute\":\"stop\"}", r)) {
+            log_line("lsm", "idle for " + std::to_string(limit) + "s with no open windows: paused macOS VM (0% CPU)");
+        } else {
+            // QMP stop failed: unpark capture cleanly instead of hanging in paused state.
+            vm_paused_.store(false);
+            capture_active_.store(running_.load());
+            pause_cv_.notify_all();
+        }
+    }
+}
+
 void Streamer::clip_loop() {
     while (running_.load()) {
-        std::string text;
+        PendingClip item;
         {
             std::unique_lock<std::mutex> lk(clip_mu_);
             clip_cv_.wait(lk, [&] { return pending_clip_.has_value() || !running_.load(); });
             if (!running_.load()) break;
-            text = std::move(*pending_clip_);
+            item = std::move(*pending_clip_);
             pending_clip_.reset();
         }
-        if (!watching_.load()) continue;
-        // Pipe raw UTF-8 directly to pbcopy over the multiplexed SSH ControlMaster:
-        // handles arbitrary payloads up to 1 MB cleanly with no zsh ARG_MAX or sh_mu_ stall.
+        if (!watching_.load() || vm_paused_.load()) continue;
         auto a = ssh_argv(ssh_port_);
-        a.push_back("LANG=en_US.UTF-8 pbcopy");
+        if (item.is_png) {
+            a.push_back(R"(osascript -l JavaScript -e 'ObjC.import("AppKit"); var d=$.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile; if(d.length>0){var pb=$.NSPasteboard.generalPasteboard; pb.clearContents; pb.setDataForType(d, $.NSPasteboardTypePNG);}')");
+        } else {
+            // Pipe raw UTF-8 directly to pbcopy over the multiplexed SSH ControlMaster:
+            // handles arbitrary payloads up to 1 MB cleanly with no zsh ARG_MAX or sh_mu_ stall.
+            a.push_back("LANG=en_US.UTF-8 pbcopy");
+        }
         Proc p;
         if (!spawn(a, p)) continue;
         clip_pid_.store(p.pid);
-        const bool ok = write_all_fd(p.in_w, text.data(), text.size());
+        const bool ok = write_all_fd(p.in_w, item.data.data(), item.data.size());
         close_in(p);
         if (!ok) kill_proc(p);
         else wait_exit(p, 15000);
@@ -313,12 +382,23 @@ void Streamer::clip_loop() {
 }
 
 void Streamer::set_guest_clipboard(const std::string& text) {
-    if (text.empty() || text.size() > 1000000 || !watching_.load()) return;
+    if (text.empty() || text.size() > 1000000 || !watching_.load() || vm_paused_.load()) return;
     {
         std::lock_guard<std::mutex> lk(clip_mu_);
         if (text == last_clip_) return;   // came from the guest
         last_clip_ = text;
-        pending_clip_ = text;
+        pending_clip_ = PendingClip{false, text};
+    }
+    clip_cv_.notify_one();
+}
+
+void Streamer::set_guest_clipboard_png(const std::string& png) {
+    if (png.empty() || png.size() > 16u * 1024u * 1024u || !watching_.load() || vm_paused_.load()) return;
+    {
+        std::lock_guard<std::mutex> lk(clip_mu_);
+        if (png == last_clip_png_) return;   // came from the guest
+        last_clip_png_ = png;
+        pending_clip_ = PendingClip{true, png};
     }
     clip_cv_.notify_one();
 }
@@ -379,6 +459,8 @@ void Streamer::preload_apps() {
 }
 
 bool Streamer::launch_app(const std::string& app, std::string& err) {
+    if (vm_paused_.load()) wake_vm();
+    last_visible_ms_.store(now_ms());
     std::string cmd;
     if (app.find('/') != std::string::npos) cmd = "open " + sh_quote(app);
     else if (app.find('.') != std::string::npos) cmd = "open -b " + sh_quote(app);
@@ -437,6 +519,7 @@ std::string Streamer::debug_json() const {
       << ",\"capture_status\":" << json_string(capture_status_)
       << ",\"vnc\":" << (vnc_live_.load() ? "true" : "false") << ",\"protocol\":" << protocol_.load()
       << ",\"focus\":" << focus_.load() << ",\"guest_events\":" << (guest_events_supported_.load() ? "true" : "false")
+      << ",\"paused\":" << (vm_paused_.load() ? "true" : "false") << ",\"idle_pause_secs\":" << idle_pause_secs_.load()
       << ",\"input_asked\":" << asked_.load() << ",\"input_direct\":" << direct_.load()
       << ",\"windows\":[";
     bool first = true;
@@ -742,6 +825,7 @@ void Streamer::apply_window_list(const std::string& list) {
     } else {
         for (auto& w : changed) out_.upsert(w, scale_.load());
     }
+    if (!disconnected && window_count() > 0) last_visible_ms_.store(now_ms());
     if (scene_changed || disconnected) { cap_kick_.store(true); cap_cv_.notify_one(); }
 }
 
@@ -1445,10 +1529,15 @@ void Streamer::scroll(uint32_t wid, double lx, double ly, double dy, double dx) 
     }
 }
 
-void Streamer::key(uint32_t wid, const std::string& qcode, bool down) {
+void Streamer::key(uint32_t wid, const std::string& qcode, bool down, bool repeat) {
     if (qcode.empty()) return;
-    if (mode_ == CaptureMode::Independent) target_input({Input::Key, wid, 0, 0, 0, down, qcode});
-    else queue(key_ev(qcode, down));
+    if (mode_ == CaptureMode::Independent) {
+        Input in{Input::Key, wid, 0, 0, 0, down, qcode};
+        in.repeat = repeat;
+        target_input(std::move(in));
+    } else if (!repeat) {
+        queue(key_ev(qcode, down));
+    }
 }
 
 void Streamer::release_input() {

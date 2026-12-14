@@ -151,6 +151,14 @@ final class GuestInput {
     ]
 
     private static let arrowKeys: Set<String> = ["up", "down", "left", "right"]
+    // Non-character editing/nav keys that should set .keyboardEventAutorepeat = 1 on repeats.
+    // Character keys (a-z, digits, punctuation) intentionally leave autorepeat = 0 on synthetic
+    // Linux repeat keyDowns so macOS ApplePressAndHoldEnabled never swallows repeated letters
+    // (e.g. 'x' -> 'x' instead of 'xxxxxx') or pops up accent pickers on 'a'.
+    private static let autoRepeatKeys: Set<String> = [
+        "backspace", "delete", "up", "down", "left", "right",
+        "home", "end", "pgup", "pgdn", "tab", "ret", "spc", "kp_enter",
+    ]
     private static let secondaryFnKeys: Set<String> = [
         "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10",
         "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20",
@@ -379,7 +387,7 @@ final class GuestInput {
         return "OK"
     }
 
-    func key(scene: WindowScene, wid: CGWindowID, qcode: String, down: Bool) -> String {
+    func key(scene: WindowScene, wid: CGWindowID, qcode: String, down: Bool, isRepeat: Bool = false) -> String {
         // Always release keys/modifiers previously pressed via CGEventPost even if the input
         // source or Secure Input state changed before key-up.
         if !down {
@@ -445,6 +453,9 @@ final class GuestInput {
         }
 
         guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: down) else { return "NO" }
+        if down && isRepeat && (hasCommandModifier || Self.autoRepeatKeys.contains(qcode)) {
+            ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        }
         ev.flags = activeFlags(extra: extra)
         ev.post(tap: .cghidEventTap)
         return "OK"

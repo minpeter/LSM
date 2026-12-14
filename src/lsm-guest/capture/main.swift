@@ -4,6 +4,7 @@ import Carbon
 import Darwin
 import Foundation
 import Metal
+import os
 import OSLog
 import ScreenCaptureKit
 
@@ -24,8 +25,14 @@ final class CaptureService {
     }
 
     private struct StreamBox: @unchecked Sendable {
+        let id: UUID
         let stream: SCStream
         let output: WindowOutput
+        init(id: UUID = UUID(), stream: SCStream, output: WindowOutput) {
+            self.id = id
+            self.stream = stream
+            self.output = output
+        }
     }
 
     private struct ConfigBox: @unchecked Sendable {
@@ -34,6 +41,21 @@ final class CaptureService {
 
     private struct FilterBox: @unchecked Sendable {
         let filter: SCContentFilter
+    }
+
+    private final class OnceCallback: Sendable {
+        private let fn: OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>
+        init(_ body: @escaping @Sendable (String) -> Void) {
+            fn = OSAllocatedUnfairLock(initialState: body)
+        }
+        func fire(_ source: String) {
+            let cb = fn.withLock { slot -> (@Sendable (String) -> Void)? in
+                let current = slot
+                slot = nil
+                return current
+            }
+            cb?(source)
+        }
     }
 
     private static func configuration(size: CGSize, pointPixelScale: CGFloat, fps: Int32) -> SCStreamConfiguration {
@@ -71,14 +93,17 @@ final class CaptureService {
     // Seed an initial frame via SCScreenshotManager so static menus, nested submenus,
     // toolbar popovers, and newly opened Chromium popups render immediately instead of sitting
     // at frames:0 while SCStream waits for a post-start repaint or gets suspended (frameStatus=4).
+    @discardableResult
     private nonisolated static func seedFrame(id: CGWindowID, token: UUID, filter: FilterBox,
-                                              config: ConfigBox, mailbox: VideoMailbox, log: Logger) async {
+                                              config: ConfigBox, mailbox: VideoMailbox, log: Logger,
+                                              onFirstFrame: (@Sendable () -> Void)? = nil) async -> Bool {
         do {
             let image = try await SCScreenshotManager.captureImage(
                 contentFilter: filter.filter, configuration: config.config)
             if let pixels = WindowOutput.pixelBuffer(from: image) {
+                onFirstFrame?()
                 mailbox.push(Capture(buffer: pixels), id: id, token: token)
-                return
+                return true
             }
             log.warning("seedFrame pixelBuffer nil wid=\(id) size=\(image.width)x\(image.height) bpc=\(image.bitsPerComponent) cs=\(String(describing: image.colorSpace?.name), privacy: .public)")
         } catch {
@@ -89,7 +114,9 @@ final class CaptureService {
                 contentFilter: filter.filter, configuration: config.config)
             if let pixels = sample.imageBuffer,
                CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_32BGRA {
+                onFirstFrame?()
                 mailbox.push(Capture(buffer: pixels), id: id, token: token)
+                return true
             } else {
                 let fmt = sample.imageBuffer.map { CVPixelBufferGetPixelFormatType($0) } ?? 0
                 log.warning("seedFrame captureSampleBuffer unusable wid=\(id) fmt=\(fmt)")
@@ -97,6 +124,7 @@ final class CaptureService {
         } catch {
             log.warning("seedFrame captureSampleBuffer wid=\(id) failed: \(error.localizedDescription, privacy: .public)")
         }
+        return false
     }
 
     private func scheduleSeed(id: CGWindowID, token: UUID, delayMs: Int, maxStreamFrames: Int, skipIfHasFrame: Bool = true) {
@@ -125,6 +153,7 @@ final class CaptureService {
     private let scene = WindowScene()
     private let waker = SceneWaker()
     private let guestInput = GuestInput()
+    private let cursorTracker = CursorTracker()
     private let log = Logger(subsystem: "org.lsm.capture", category: "capture")
     private let samples = DispatchQueue(label: "org.lsm.capture.samples", qos: .userInitiated)
     private var active: [CGWindowID: Active] = [:]
@@ -205,10 +234,32 @@ final class CaptureService {
         let pasteboard = NSPasteboard.general
         guard pasteboard.changeCount != clipCount else { return }
         clipCount = pasteboard.changeCount
-        if let s = pasteboard.string(forType: .string), s.utf8.count < 1_000_000 {
-            box.copy("C " + Data(s.utf8).base64EncodedString())
+        let text = pasteboard.string(forType: .string)
+        if version >= 2 {
+            var png: Data? = pasteboard.data(forType: .png)
+            // Fall back to TIFF->PNG only when no plain text is present (Finder file copies put
+            // filename as .string alongside a file-icon .tiff).
+            if png == nil, text == nil, let tiff = pasteboard.data(forType: .tiff),
+               let rep = NSBitmapImageRep(data: tiff) {
+                png = rep.representation(using: .png, properties: [:])
+            }
+            if let png, (1...16_777_216).contains(png.count) {
+                box.copyImage(png)
+            }
+        }
+        if let text, text.utf8.count < 1_000_000 {
+            box.copy("C " + Data(text.utf8).base64EncodedString())
         }
     }
+
+    private func pollCursor(_ box: VideoMailbox) {
+        guard version >= 2, !isIdleThrottled else { return }
+        if let shape = cursorTracker.pollChangedShape() {
+            box.cursor("M " + shape)
+        }
+    }
+
+
 
     private func recordFailure(for id: CGWindowID) -> Int {
         let count = (failed[id]?.count ?? 0) + 1
@@ -291,20 +342,25 @@ final class CaptureService {
             guard parts.count == 6, let x = Int(parts[2]), let y = Int(parts[3]),
                   let button = Int(parts[4]), let downInt = Int(parts[5]),
                   (0...1).contains(downInt) else { return "NO" }
-            return await guestInput.button(scene: scene, wid: id, x: x, y: y, button: button, down: downInt == 1)
+            let res = await guestInput.button(scene: scene, wid: id, x: x, y: y, button: button, down: downInt == 1)
+            pollCursor(mailbox)
+            return res
         case "move":
             noteUserActivity()
             guard parts.count == 4, let x = Int(parts[2]), let y = Int(parts[3]) else { return "NO" }
-            return guestInput.move(scene: scene, wid: id, x: x, y: y)
+            let res = guestInput.move(scene: scene, wid: id, x: x, y: y)
+            pollCursor(mailbox)
+            return res
         case "evkey":
-            guard parts.count == 4, let downInt = Int(parts[3]), (0...1).contains(downInt) else { return "NO" }
+            guard (4...5).contains(parts.count), let downInt = Int(parts[3]), (0...1).contains(downInt) else { return "NO" }
             let qcode = String(parts[2])
             let down = downInt == 1
+            let isRepeat = (parts.count == 5 && parts[4] == "1")
             // Wake scene promptly on Command shortcuts (e.g. Cmd+F / Cmd+L), Esc, or Return so
             // newly opened/dismissed popups are enumerated within 80ms instead of waiting 3s.
-            let shouldWakeScene = down && (guestInput.hasCommandModifier || qcode == "esc" || qcode == "ret")
+            let shouldWakeScene = down && !isRepeat && (guestInput.hasCommandModifier || qcode == "esc" || qcode == "ret")
             noteUserActivity(sceneWake: shouldWakeScene)
-            return guestInput.key(scene: scene, wid: id, qcode: qcode, down: down)
+            return guestInput.key(scene: scene, wid: id, qcode: qcode, down: down, isRepeat: isRepeat)
         default: return "NO"
         }
     }
@@ -345,6 +401,7 @@ final class CaptureService {
         DispatchQueue.global(qos: .userInitiated).async { box.write(to: peer) }
         var previous = ""
         clipCount = NSPasteboard.general.changeCount
+        cursorTracker.reset()
         let clipTask = Task { @MainActor [weak self] in
             while !Task.isCancelled && !box.stopped {
                 try? await Task.sleep(for: .milliseconds(350))
@@ -352,7 +409,19 @@ final class CaptureService {
                 self.pollClipboard(box)
             }
         }
-        defer { clipTask.cancel() }
+        let cursorTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled && !box.stopped {
+                guard let self else { break }
+                let delayMs = self.isIdleThrottled ? 500 : 50
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled && !box.stopped else { break }
+                self.pollCursor(box)
+            }
+        }
+        defer {
+            clipTask.cancel()
+            cursorTask.cancel()
+        }
         var errors = 0
         var burst = Date.distantPast
         var lastPacket = ""
@@ -405,6 +474,7 @@ final class CaptureService {
             }
         }
         clipTask.cancel()
+        cursorTask.cancel()
         waker.stop()
         _ = guestInput.releaseAll()
         isIdleThrottled = false
@@ -431,6 +501,7 @@ final class CaptureService {
 
     private func reconcile(_ box: VideoMailbox, scenePacket: String, previous: inout String) async {
         var starting: [(CGWindowID, UUID, StreamBox, FilterBox, ConfigBox)] = []
+        var startingPopups: [(CGWindowID, UUID, StreamBox, FilterBox, ConfigBox, OnceCallback)] = []
         var stopping: [StreamBox] = []
         var resizing: [(CGWindowID, UUID, StreamBox, ConfigBox, Bool)] = []
         let menuOpen = scene.nodes.values.contains { $0.kind == .menu }
@@ -473,7 +544,19 @@ final class CaptureService {
             let wantFps = targetFps(for: id, idle: idleThrottled)
             let config = Self.configuration(size: size, pointPixelScale: pointPixelScale, fps: wantFps)
             let token = UUID()
-            let output = WindowOutput(id: id, token: token, mailbox: box) { [weak self] id, token, error in
+            let startClock = ContinuousClock.now
+            let isPopup = (node.kind != .document)
+            let onceFirst: OnceCallback? = isPopup ? OnceCallback { [log = self.log] source in
+                let ms = (ContinuousClock.now - startClock).components
+                let totalMs = Double(ms.seconds) * 1000.0 + Double(ms.attoseconds) / 1e15
+                log.info("popup_to_frame0_ms wid=\(id) source=\(source, privacy: .public) ms=\(String(format: "%.1f", totalMs), privacy: .public)")
+            } : nil
+            let onStreamFirst: (@Sendable () -> Void)? = onceFirst.map { cb in
+                { @Sendable in cb.fire("stream") }
+            }
+
+            let output = WindowOutput(id: id, token: token, mailbox: box, onFirstFrame: onStreamFirst) { [weak self] id, token, isActive, error in
+                guard isActive else { return }
                 Task { @MainActor in self?.streamFailed(id, token: token, error: error) }
             }
             let stream = SCStream(filter: filter, configuration: config, delegate: output)
@@ -482,8 +565,13 @@ final class CaptureService {
                 let value = Active(stream: stream, dimensions: size, pointPixelScale: pointPixelScale,
                                    fps: wantFps, token: token, output: output)
                 active[id] = value
-                starting.append((id, token, StreamBox(stream: stream, output: output),
-                                 FilterBox(filter: filter), ConfigBox(config: config)))
+                let item = StreamBox(stream: stream, output: output)
+                if let onceFirst {
+                    let seedCfg = Self.screenshotConfiguration(size: size, pointPixelScale: pointPixelScale)
+                    startingPopups.append((id, token, item, FilterBox(filter: filter), ConfigBox(config: seedCfg), onceFirst))
+                } else {
+                    starting.append((id, token, item, FilterBox(filter: filter), ConfigBox(config: config)))
+                }
             } catch {
                 let count = recordFailure(for: id)
                 if scene.onScreen(id) && (node.kind == .document || count <= 3) {
@@ -492,7 +580,7 @@ final class CaptureService {
                 }
             }
         }
-        if scenePacket != previous || !starting.isEmpty || !stopping.isEmpty {
+        if scenePacket != previous || !starting.isEmpty || !startingPopups.isEmpty || !stopping.isEmpty {
             previous = scenePacket
             box.update(scenePacket, allowed: active.mapValues(\.token))
         }
@@ -547,15 +635,48 @@ final class CaptureService {
                 waker.kick()
             }
         }
-        if !starting.isEmpty {
-            // Kick off immediate screenshot seeds for popups/menus/dialogs in parallel with
-            // startCapture() (which can take ~1s on llvmpipe) so frame 0 renders without delay.
-            for (id, token, _, _, _) in starting {
-                if let kind = scene.nodes[id]?.kind, kind != .document {
-                    scheduleSeed(id: id, token: token, delayMs: 20, maxStreamFrames: 0)
-                    scheduleSeed(id: id, token: token, delayMs: 450, maxStreamFrames: 0)
+        // Seed-First Async Popup Pipeline: capture & push Frame 0 via SCScreenshotManager FIRST
+        // with ZERO replayd contention from SCStream.startCapture(), then start SCStream
+        // asynchronously in the background for subsequent live hover/typing repaints.
+        for (id, token, item, filter, seedCfg, onceFirst) in startingPopups {
+            let log = self.log
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let seeded = await Self.seedFrame(
+                    id: id, token: token, filter: filter, config: seedCfg,
+                    mailbox: box, log: log, onFirstFrame: { onceFirst.fire("seed") }
+                )
+                guard !box.stopped else { return }
+                let stillActive = await MainActor.run { [weak self] in
+                    self?.active[id]?.token == token
+                }
+                guard stillActive else {
+                    item.output.park()
+                    try? item.stream.removeStreamOutput(item.output, type: .screen)
+                    return
+                }
+                do {
+                    try await item.stream.startCapture()
+                    await MainActor.run { [weak self] in
+                        guard let self, self.active[id]?.token == token else {
+                            item.output.park()
+                            try? item.stream.removeStreamOutput(item.output, type: .screen)
+                            Task.detached { try? await item.stream.stopCapture() }
+                            return
+                        }
+                        self.failed.removeValue(forKey: id)
+                        if !seeded {
+                            self.scheduleSeed(id: id, token: token, delayMs: 150, maxStreamFrames: 0)
+                        }
+                    }
+                } catch {
+                    await MainActor.run { [weak self] in
+                        self?.streamFailed(id, token: token, error: error)
+                    }
                 }
             }
+        }
+
+        if !starting.isEmpty {
             let startResults = await withTaskGroup(of: (CGWindowID, UUID, (any Error)?).self) { group in
                 for (id, token, item, _, _) in starting {
                     group.addTask {

@@ -174,6 +174,7 @@ ok=$((ok + ${sys_ok:-0}))
 
 # Interface work nobody sees: no animations, no transparency (cuts Tahoe Liquid Glass blur on llvmpipe).
 defaults write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool false
+defaults write NSGlobalDomain ApplePressAndHoldEnabled -bool false
 defaults write NSGlobalDomain NSWindowResizeTime -float 0.001
 defaults write com.apple.universalaccess reduceMotion -bool true 2>/dev/null
 defaults write com.apple.universalaccess reduceTransparency -bool true 2>/dev/null
