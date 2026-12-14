@@ -4,13 +4,16 @@
 
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
+#include <filesystem>
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
@@ -19,6 +22,10 @@
 #include <set>
 #include <sstream>
 #include <thread>
+
+#ifdef LSM_HAVE_WAYLAND_SHM
+#include <wayland-client.h>
+#endif
 
 extern char** environ;
 
@@ -32,6 +39,332 @@ constexpr int kTileMinW = 480, kTileMinH = 320;
 // Linux-side resizes: how often macOS gets the new size while an edge is dragged, and how long
 // after the last change the drag counts as over.
 constexpr int64_t kResizeEveryMs = 40, kResizeSettleMs = 250;
+}
+
+bool is_software_drm_vendor(const std::string& vendor) {
+    size_t start = 0;
+    while (start < vendor.size() && std::isspace(static_cast<unsigned char>(vendor[start]))) ++start;
+    size_t end = vendor.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(vendor[end - 1]))) --end;
+    std::string v = vendor.substr(start, end - start);
+    for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return v.empty() || v == "0x1af4" || v == "0x1234" || v == "0x1b36" || v == "0x15ad";
+}
+
+bool has_hardware_drm_render_node(const std::string& drm_dir) {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(drm_dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (!name.starts_with("renderD")) continue;
+        const std::string vendor = read_file((entry.path() / "device/vendor").string());
+        if (!is_software_drm_vendor(vendor)) return true;
+    }
+    return false;
+}
+
+std::string preferred_sdl_renderer(const std::string& env_override, bool has_hw_drm, bool always_software_env) {
+    if (!env_override.empty() && env_override != "auto") return env_override;
+    if (always_software_env || !has_hw_drm) return "software";
+    return {};
+}
+
+SDL_Renderer* create_best_renderer(SDL_Window* win, const std::string& preferred, std::string* chosen_name) {
+    SDL_Renderer* ren = nullptr;
+    if (!preferred.empty()) ren = SDL_CreateRenderer(win, preferred.c_str());
+    if (!ren) ren = SDL_CreateRenderer(win, nullptr);
+    if (ren && chosen_name) {
+        const char* name = SDL_GetRendererName(ren);
+        *chosen_name = name ? name : "";
+    }
+    return ren;
+}
+
+namespace {
+
+// Fixed-point bilinear sample of a 4-byte BGRA pixel at (fx, fy) in [0, w-1] x [0, h-1].
+inline void sample_bgra_bilinear(const uint8_t* src, int sw, int sh, float fx, float fy, uint8_t out[4]) {
+    fx = std::clamp(fx, 0.0f, float(sw - 1));
+    fy = std::clamp(fy, 0.0f, float(sh - 1));
+    const int x0 = int(fx), y0 = int(fy);
+    const int x1 = std::min(x0 + 1, sw - 1), y1 = std::min(y0 + 1, sh - 1);
+    const float tx = fx - x0, ty = fy - y0;
+    const float w00 = (1.0f - tx) * (1.0f - ty);
+    const float w10 = tx * (1.0f - ty);
+    const float w01 = (1.0f - tx) * ty;
+    const float w11 = tx * ty;
+    const uint8_t* p00 = src + (size_t(y0) * sw + x0) * 4;
+    const uint8_t* p10 = src + (size_t(y0) * sw + x1) * 4;
+    const uint8_t* p01 = src + (size_t(y1) * sw + x0) * 4;
+    const uint8_t* p11 = src + (size_t(y1) * sw + x1) * 4;
+    for (int c = 0; c < 4; ++c) {
+        const float v = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+        out[c] = static_cast<uint8_t>(std::clamp(int(v + 0.5f), 0, 255));
+    }
+}
+
+} // namespace
+
+void blit_bgra_copy(uint8_t* dst, int dst_w, int dst_h, const SDL_FRect& dst_rect,
+                    const uint8_t* src, int src_w, int src_h) {
+    if (!dst || !src || dst_w < 1 || dst_h < 1 || src_w < 1 || src_h < 1) return;
+    const int rx = int(std::lround(dst_rect.x));
+    const int ry = int(std::lround(dst_rect.y));
+    const int rw = int(std::lround(dst_rect.w));
+    const int rh = int(std::lround(dst_rect.h));
+    if (rx == 0 && ry == 0 && rw == dst_w && rh == dst_h && src_w == dst_w && src_h == dst_h) {
+        std::memcpy(dst, src, size_t(dst_w) * dst_h * 4);
+        return;
+    }
+    std::memset(dst, 0, size_t(dst_w) * dst_h * 4);
+    if (rw < 1 || rh < 1) return;
+    const int x0 = std::max(0, rx), y0 = std::max(0, ry);
+    const int x1 = std::min(dst_w, rx + rw), y1 = std::min(dst_h, ry + rh);
+    if (x0 >= x1 || y0 >= y1) return;
+    if (rw == src_w && rh == src_h) {
+        const size_t row_bytes = size_t(x1 - x0) * 4;
+        for (int y = y0; y < y1; ++y) {
+            std::memcpy(dst + (size_t(y) * dst_w + x0) * 4,
+                        src + (size_t(y - ry) * src_w + (x0 - rx)) * 4, row_bytes);
+        }
+        return;
+    }
+    const float sx = float(src_w) / float(rw), sy = float(src_h) / float(rh);
+    for (int y = y0; y < y1; ++y) {
+        const float fy = (float(y - ry) + 0.5f) * sy - 0.5f;
+        uint8_t* drow = dst + (size_t(y) * dst_w + x0) * 4;
+        for (int x = x0; x < x1; ++x, drow += 4) {
+            const float fx = (float(x - rx) + 0.5f) * sx - 0.5f;
+            sample_bgra_bilinear(src, src_w, src_h, fx, fy, drow);
+        }
+    }
+}
+
+void composite_bgra_straight(uint8_t* dst, int dst_w, int dst_h, int ox, int oy,
+                             const uint32_t* src, int src_w, int src_h) {
+    if (!dst || !src || dst_w < 1 || dst_h < 1 || src_w < 1 || src_h < 1) return;
+    const int x0 = std::max(0, ox), y0 = std::max(0, oy);
+    const int x1 = std::min(dst_w, ox + src_w), y1 = std::min(dst_h, oy + src_h);
+    for (int y = y0; y < y1; ++y) {
+        uint8_t* d = dst + (size_t(y) * dst_w + x0) * 4;
+        const uint32_t* s = src + size_t(y - oy) * src_w + (x0 - ox);
+        for (int x = x0; x < x1; ++x, d += 4, ++s) {
+            const uint32_t px = *s;
+            const uint32_t sa = (px >> 24) & 0xffu;
+            if (sa == 0) continue;
+            const uint32_t sr = (px >> 16) & 0xffu;
+            const uint32_t sg = (px >> 8) & 0xffu;
+            const uint32_t sb = px & 0xffu;
+            if (sa == 255) {
+                d[0] = static_cast<uint8_t>(sb);
+                d[1] = static_cast<uint8_t>(sg);
+                d[2] = static_cast<uint8_t>(sr);
+                d[3] = 255;
+            } else {
+                const uint32_t inv = 255 - sa;
+                d[0] = static_cast<uint8_t>((sb * sa + d[0] * inv + 127) / 255);
+                d[1] = static_cast<uint8_t>((sg * sa + d[1] * inv + 127) / 255);
+                d[2] = static_cast<uint8_t>((sr * sa + d[2] * inv + 127) / 255);
+                d[3] = static_cast<uint8_t>(sa + (d[3] * inv + 127) / 255);
+            }
+        }
+    }
+}
+
+void composite_bgra_premul(uint8_t* dst, int dst_w, int dst_h, const SDL_FRect& dst_rect,
+                           const uint8_t* src, int src_w, int src_h) {
+    if (!dst || !src || dst_w < 1 || dst_h < 1 || src_w < 1 || src_h < 1) return;
+    const int rx = int(std::lround(dst_rect.x));
+    const int ry = int(std::lround(dst_rect.y));
+    const int rw = int(std::lround(dst_rect.w));
+    const int rh = int(std::lround(dst_rect.h));
+    if (rw < 1 || rh < 1) return;
+    const int x0 = std::max(0, rx), y0 = std::max(0, ry);
+    const int x1 = std::min(dst_w, rx + rw), y1 = std::min(dst_h, ry + rh);
+    if (x0 >= x1 || y0 >= y1) return;
+    const bool one_to_one = (rw == src_w && rh == src_h);
+    const float sx = float(src_w) / float(rw), sy = float(src_h) / float(rh);
+    for (int y = y0; y < y1; ++y) {
+        const float fy = (float(y - ry) + 0.5f) * sy - 0.5f;
+        uint8_t* d = dst + (size_t(y) * dst_w + x0) * 4;
+        for (int x = x0; x < x1; ++x, d += 4) {
+            uint8_t sp[4];
+            if (one_to_one) {
+                const uint8_t* p = src + (size_t(y - ry) * src_w + (x - rx)) * 4;
+                std::memcpy(sp, p, 4);
+            } else {
+                const float fx = (float(x - rx) + 0.5f) * sx - 0.5f;
+                sample_bgra_bilinear(src, src_w, src_h, fx, fy, sp);
+            }
+            const uint32_t sa = sp[3];
+            if (sa == 0) continue;
+            if (sa == 255) {
+                std::memcpy(d, sp, 4);
+            } else {
+                const uint32_t inv = 255 - sa;
+                for (int c = 0; c < 4; ++c) {
+                    const uint32_t v = sp[c] + (d[c] * inv + 127) / 255;
+                    d[c] = static_cast<uint8_t>(v > 255 ? 255 : v);
+                }
+            }
+        }
+    }
+}
+
+#ifdef LSM_HAVE_WAYLAND_SHM
+struct SdlPresenter::WlShmGlobals {
+    wl_display* dpy = nullptr;
+    wl_registry* reg = nullptr;
+    wl_shm* shm = nullptr;
+    ~WlShmGlobals() {
+        if (shm) wl_shm_destroy(shm);
+        if (reg) wl_registry_destroy(reg);
+    }
+};
+
+struct SdlPresenter::HostWin::WlShmSurface {
+    struct Slot {
+        wl_buffer* buf = nullptr;
+        uint8_t* mem = nullptr;
+        size_t size = 0;
+        int w = 0, h = 0;
+        bool busy = false;
+        void reset() {
+            if (buf) { wl_buffer_destroy(buf); buf = nullptr; }
+            if (mem && size) { munmap(mem, size); mem = nullptr; size = 0; }
+            w = h = 0;
+            busy = false;
+        }
+        static void on_release(void* data, wl_buffer*) {
+            static_cast<Slot*>(data)->busy = false;
+        }
+        bool alloc(wl_shm* shm, int nw, int nh) {
+            static const wl_buffer_listener kListener = { on_release };
+            reset();
+            const size_t sz = size_t(nw) * size_t(nh) * 4;
+            if (sz == 0) return false;
+            int fd = memfd_create("lsm-wl-shm", MFD_CLOEXEC);
+            if (fd < 0) return false;
+            if (ftruncate(fd, static_cast<off_t>(sz)) != 0) { close(fd); return false; }
+            void* m = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (m == MAP_FAILED) { close(fd); return false; }
+            wl_shm_pool* pool = wl_shm_create_pool(shm, fd, static_cast<int32_t>(sz));
+            close(fd);
+            if (!pool) { munmap(m, sz); return false; }
+            wl_buffer* b = wl_shm_pool_create_buffer(pool, 0, nw, nh, nw * 4, WL_SHM_FORMAT_ARGB8888);
+            wl_shm_pool_destroy(pool);
+            if (!b) { munmap(m, sz); return false; }
+            buf = b;
+            mem = static_cast<uint8_t*>(m);
+            size = sz;
+            w = nw;
+            h = nh;
+            busy = false;
+            wl_buffer_add_listener(buf, &kListener, this);
+            return true;
+        }
+    };
+    wl_surface* surf = nullptr;
+    Slot slots[2]{};
+    explicit WlShmSurface(wl_surface* s) : surf(s) {}
+    void destroy() {
+        slots[0].reset();
+        slots[1].reset();
+        surf = nullptr;
+    }
+    ~WlShmSurface() { destroy(); }
+};
+
+namespace {
+void on_wl_reg_global(void* data, wl_registry* reg, uint32_t name, const char* iface, uint32_t ver) {
+    auto* shm_out = static_cast<wl_shm**>(data);
+    if (!*shm_out && std::strcmp(iface, wl_shm_interface.name) == 0)
+        *shm_out = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, ver < 1 ? ver : 1));
+}
+void on_wl_reg_remove(void*, wl_registry*, uint32_t) {}
+const wl_registry_listener kWlRegListener = { on_wl_reg_global, on_wl_reg_remove };
+} // namespace
+#else
+struct SdlPresenter::WlShmGlobals {};
+struct SdlPresenter::HostWin::WlShmSurface { void destroy() {} };
+#endif
+
+bool SdlPresenter::ensure_wl_shm(SDL_Window* win) {
+#ifdef LSM_HAVE_WAYLAND_SHM
+    if (wl_shm_ && wl_shm_->shm) return true;
+    const SDL_PropertiesID props = SDL_GetWindowProperties(win);
+    auto* dpy = static_cast<wl_display*>(SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr));
+    if (!dpy) return false;
+    auto g = std::make_unique<WlShmGlobals>();
+    g->dpy = dpy;
+    g->reg = wl_display_get_registry(dpy);
+    if (!g->reg) return false;
+    wl_registry_add_listener(g->reg, &kWlRegListener, &g->shm);
+    wl_display_roundtrip(dpy);
+    if (!g->shm) return false;
+    wl_shm_ = std::move(g);
+    return true;
+#else
+    (void)win;
+    return false;
+#endif
+}
+
+void SdlPresenter::redraw_wl_shm(HostWin& hw) {
+#ifdef LSM_HAVE_WAYLAND_SHM
+    if (!hw.shm || !hw.win || !wl_shm_ || !wl_shm_->shm || hw.tw < 1 || hw.th < 1 ||
+        hw.shm_px.size() < size_t(hw.tw) * size_t(hw.th) * 4) return;
+    const SDL_PropertiesID props = SDL_GetWindowProperties(hw.win);
+    auto* surf = static_cast<wl_surface*>(SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr));
+    if (!surf) surf = hw.shm->surf;
+    if (!surf) return;
+    hw.shm->surf = surf;
+    int w = 0, h = 0, pw = 0, ph = 0;
+    if (!SDL_GetWindowSize(hw.win, &w, &h) || w < 1 || h < 1 ||
+        !SDL_GetWindowSizeInPixels(hw.win, &pw, &ph) || pw < 1 || ph < 1) return;
+    SDL_FRect dst{0, 0, static_cast<float>(hw.tw), static_cast<float>(hw.th)};
+    if (hw.g.independent) {
+        dst = viewport(hw);
+        const float sx = float(pw) / w, sy = float(ph) / h;
+        dst = {dst.x * sx, dst.y * sy, dst.w * sx, dst.h * sy};
+    }
+    wl_display_dispatch_pending(wl_shm_->dpy);
+    auto* slot = !hw.shm->slots[0].busy ? &hw.shm->slots[0]
+               : (!hw.shm->slots[1].busy ? &hw.shm->slots[1] : &hw.shm->slots[0]);
+    if (slot->busy || !slot->buf || slot->w != pw || slot->h != ph) {
+        if (!slot->alloc(wl_shm_->shm, pw, ph)) return;
+    }
+    blit_bgra_copy(slot->mem, pw, ph, dst, hw.shm_px.data(), hw.tw, hw.th);
+    if (hw.g.independent && hw.g.w > 0 && hw.g.h > 0) {
+        const auto& b = hw.g.buttons;
+        if (b.size() == 3 && hw.g.normal()) {
+            const float sx = dst.w / hw.g.w, sy = dst.h / hw.g.h;
+            const bool active = SDL_GetWindowFlags(hw.win) & SDL_WINDOW_INPUT_FOCUS;
+            const LightsImage img = render_lights(b, dst, sx, sy, hw.chrome_bg, active, hw.lights_hot);
+            if (img.W > 0 && img.H > 0)
+                composite_bgra_straight(slot->mem, pw, ph, img.ox, img.oy, img.px.data(), img.W, img.H);
+        }
+        std::vector<const HostWin*> layers;
+        for (const auto& [id, layer] : wins_)
+            if (layer.inline_root == hw.g.wid && !layer.dismissed && layer.tw > 0 && layer.th > 0 &&
+                layer.shm_px.size() >= size_t(layer.tw) * size_t(layer.th) * 4 &&
+                layer.g.w > 0 && layer.g.h > 0) layers.push_back(&layer);
+        std::sort(layers.begin(), layers.end(), [](const HostWin* a, const HostWin* b) { return a->g.z < b->g.z; });
+        const double sx = dst.w / hw.g.w, sy = dst.h / hw.g.h;
+        for (const HostWin* layer : layers) {
+            const auto rect = inline_rect(*layer);
+            const SDL_FRect bounds{float(dst.x + rect.x * sx), float(dst.y + rect.y * sy),
+                                   float(rect.w * sx), float(rect.h * sy)};
+            composite_bgra_premul(slot->mem, pw, ph, bounds, layer->shm_px.data(), layer->tw, layer->th);
+        }
+    }
+    slot->busy = true;
+    wl_surface_attach(surf, slot->buf, 0, 0);
+    wl_surface_damage_buffer(surf, 0, 0, pw, ph);
+    wl_surface_commit(surf);
+    wl_display_flush(wl_shm_->dpy);
+#else
+    (void)hw;
+#endif
 }
 
 static void hypr_dispatch(const std::string& addr, const std::string& what);
@@ -201,6 +534,7 @@ SdlPresenter::~SdlPresenter() {
     if (int fd = events_fd_.exchange(-1); fd >= 0) { shutdown(fd, SHUT_RDWR); close(fd); }
     for (auto* t : {&tile_t_, &events_t_}) if (t->joinable()) t->join();
     while (!wins_.empty()) do_destroy(wins_.begin()->first);
+    wl_shm_.reset();
     SDL_Quit();
 }
 
@@ -272,7 +606,23 @@ bool SdlPresenter::init(std::string& err) {
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
+    const char* sw_env = std::getenv("LIBGL_ALWAYS_SOFTWARE");
+    const bool always_sw = sw_env && sw_env[0] != '\0' && std::string(sw_env) != "0";
+    renderer_name_ = preferred_sdl_renderer(env("RENDERER"), has_hardware_drm_render_node(), always_sw);
+    if (renderer_name_ == "software" || renderer_name_ == "wl_shm") {
+        // Safety net if wl_shm is unavailable and SDL falls back to Mesa llvmpipe:
+        // avoid 12 idle llvmpipe threads, shader disk thread, and DRI2 stderr spam.
+        setenv("LIBGL_ALWAYS_SOFTWARE", "1", 0);
+        setenv("LP_NUM_THREADS", "1", 0);
+        setenv("MESA_SHADER_CACHE_DISABLE", "1", 0);
+    }
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) { err = SDL_GetError(); return false; }
+#ifdef LSM_HAVE_WAYLAND_SHM
+    if (const char* drv = SDL_GetCurrentVideoDriver();
+        drv && std::string(drv) == "wayland" && (renderer_name_ == "software" || renderer_name_ == "wl_shm")) {
+        use_wl_shm_ = true;
+    }
+#endif
     wake_event_ = SDL_RegisterEvents(1);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
@@ -509,6 +859,9 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
         hw.g = g;
         if (undismissed && hw.win && hw.shown) {
             SDL_ShowWindow(hw.win);
+#ifdef LSM_HAVE_WAYLAND_SHM
+            if (hw.shm && wl_shm_ && wl_shm_->dpy) wl_display_roundtrip(wl_shm_->dpy);
+#endif
             redraw(hw);
         }
         return;
@@ -566,9 +919,28 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
         }
     }
     if (!hw.win) { log_line("sdl", std::string("window: ") + SDL_GetError()); return; }
-    hw.ren = SDL_CreateRenderer(hw.win, nullptr);
-    if (!hw.ren) { log_line("sdl", std::string("renderer: ") + SDL_GetError()); SDL_DestroyWindow(hw.win); return; }
-    SDL_SetRenderVSync(hw.ren, 0);
+#ifdef LSM_HAVE_WAYLAND_SHM
+    if (use_wl_shm_ && ensure_wl_shm(hw.win)) {
+        const SDL_PropertiesID props = SDL_GetWindowProperties(hw.win);
+        if (auto* surf = static_cast<wl_surface*>(SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr))) {
+            hw.shm = std::make_shared<HostWin::WlShmSurface>(surf);
+            if (!renderer_logged_) {
+                renderer_logged_ = true;
+                log_line("sdl", "2D renderer: wl_shm (zero-EGL Wayland software)");
+            }
+        }
+    }
+#endif
+    if (!hw.shm) {
+        std::string chosen_renderer;
+        hw.ren = create_best_renderer(hw.win, renderer_name_, &chosen_renderer);
+        if (!hw.ren) { log_line("sdl", std::string("renderer: ") + SDL_GetError()); SDL_DestroyWindow(hw.win); return; }
+        if (!renderer_logged_) {
+            renderer_logged_ = true;
+            log_line("sdl", "2D renderer: " + (chosen_renderer.empty() ? std::string("unknown") : chosen_renderer));
+        }
+        SDL_SetRenderVSync(hw.ren, 0);
+    }
     if (!hw.popup && g.kind == WindowKind::Window) SDL_SetWindowHitTest(hw.win, &SdlPresenter::hit_cb, this);
     by_sdl_[SDL_GetWindowID(hw.win)] = g.wid;
     wins_[g.wid] = hw;
@@ -607,6 +979,7 @@ void SdlPresenter::do_destroy(uint32_t wid) {
     if (h.tex) SDL_DestroyTexture(h.tex);
     if (h.lights_tex) SDL_DestroyTexture(h.lights_tex);
     if (h.ren) SDL_DestroyRenderer(h.ren);
+    if (h.shm) { h.shm->destroy(); h.shm.reset(); }
     if (h.win) SDL_DestroyWindow(h.win);
     if (pointer_win_ == wid) pointer_win_ = 0;
     if (chrome_press_ && chrome_press_->wid == wid) chrome_press_.reset();
@@ -615,7 +988,9 @@ void SdlPresenter::do_destroy(uint32_t wid) {
 }
 
 void SdlPresenter::redraw(HostWin& hw) {
-    if (!hw.tex) return;
+    if (!hw.has_frame()) return;
+    if (hw.shm) { redraw_wl_shm(hw); return; }
+    if (!hw.ren || !hw.tex) return;
     SDL_SetRenderDrawColor(hw.ren, 0, 0, 0, 0);
     SDL_RenderClear(hw.ren);
     SDL_FRect dst{0, 0, static_cast<float>(hw.tw), static_cast<float>(hw.th)};
@@ -679,12 +1054,16 @@ void SdlPresenter::do_present_rects(uint32_t wid, int w, int h, const std::vecto
     }
     HostWin& hw = it->second;
     // Without the frame these regions change, wait for the next whole one.
-    if (hw.dismissed || !hw.tex || hw.tw != w || hw.th != h) return;
-    size_t at = 0;
-    for (const auto& r : rects) {
-        const SDL_Rect area{r.x, r.y, r.w, r.h};
-        SDL_UpdateTexture(hw.tex, &area, px.data() + at, r.w * 4);
-        at += size_t(r.w) * r.h * 4;
+    if (hw.dismissed || !hw.has_frame() || hw.tw != w || hw.th != h) return;
+    if (!hw.shm_px.empty()) {
+        patch(hw.shm_px, w, rects, px);
+    } else {
+        size_t at = 0;
+        for (const auto& r : rects) {
+            const SDL_Rect area{r.x, r.y, r.w, r.h};
+            SDL_UpdateTexture(hw.tex, &area, px.data() + at, r.w * 4);
+            at += size_t(r.w) * r.h * 4;
+        }
     }
     if (!hw.last_px.empty() && hw.last_px.size() == size_t(w) * h * 4) patch(hw.last_px, w, rects, px);
     if (hw.g.w > 0 && hw.g.h > 0) {
@@ -710,17 +1089,31 @@ void SdlPresenter::do_present(uint32_t wid, int w, int h, std::vector<uint8_t>&&
     HostWin& hw = it->second;
     if (hw.dismissed) return;
     HostWin& root = hw.inline_root ? wins_.at(hw.inline_root) : hw;
-    if (!hw.tex || hw.tw != w || hw.th != h) {
-        if (hw.tex) SDL_DestroyTexture(hw.tex);
-        // BGRA bytes in memory = ARGB8888 on little-endian.
-        hw.tex = SDL_CreateTexture(root.ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
-        if (!hw.tex) return;
-        SDL_SetTextureBlendMode(hw.tex, hw.inline_root ? SDL_BLENDMODE_BLEND_PREMULTIPLIED : SDL_BLENDMODE_NONE);
+    if (root.shm) {
+        const bool resized = hw.tw != w || hw.th != h;
+        hw.shm_px = std::move(px);
         hw.tw = w; hw.th = h;
-        if (!hw.g.independent && !hw.tiled) resize(hw, w, h);
+        if (resized && !hw.g.independent && !hw.tiled) resize(hw, w, h);
+        if (!hw.g.normal()) hw.last_px = hw.shm_px;
+    } else {
+        if (!hw.tex || hw.tw != w || hw.th != h) {
+            if (hw.tex) SDL_DestroyTexture(hw.tex);
+            // BGRA bytes in memory = ARGB8888 on little-endian.
+            hw.tex = SDL_CreateTexture(root.ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+            if (!hw.tex) return;
+            if (hw.inline_root) {
+                if (!SDL_SetTextureBlendMode(hw.tex, SDL_BLENDMODE_BLEND_PREMULTIPLIED))
+                    SDL_SetTextureBlendMode(hw.tex, SDL_BLENDMODE_BLEND);
+            } else {
+                SDL_SetTextureBlendMode(hw.tex, SDL_BLENDMODE_NONE);
+            }
+            hw.tw = w; hw.th = h;
+            if (!hw.g.independent && !hw.tiled) resize(hw, w, h);
+        }
+        SDL_UpdateTexture(hw.tex, nullptr, px.data(), w * 4);
+        if (!hw.g.normal()) hw.last_px = px;
     }
-    SDL_UpdateTexture(hw.tex, nullptr, px.data(), w * 4);
-    if (!hw.g.normal()) hw.last_px = px;
+    const std::vector<uint8_t>& frame_px = root.shm ? hw.shm_px : px;
     if (hw.g.w > 0) {
         // A frame that fits the window gives its pixels per point (1, or 2 on a HiDPI runtime).
         const double d = double(w) / hw.g.w;
@@ -730,7 +1123,7 @@ void SdlPresenter::do_present(uint32_t wid, int w, int h, std::vector<uint8_t>&&
             const auto& z = hw.g.buttons[2];
             const int px_x = int((z.x + z.w + 14) * d), px_y = int((z.y + z.h / 2.0) * d);
             if (px_x >= 0 && px_x < w && px_y >= 0 && px_y < h) {
-                const uint8_t* q = &px[(size_t(px_y) * w + px_x) * 4];
+                const uint8_t* q = &frame_px[(size_t(px_y) * w + px_x) * 4];
                 if (q[3] > 200) std::copy(q, q + 3, hw.chrome_bg);
             }
         }
@@ -745,13 +1138,21 @@ void SdlPresenter::do_present(uint32_t wid, int w, int h, std::vector<uint8_t>&&
             hw.edge = SDL_HITTEST_NORMAL;
         }
     }
+    if (hw.inline_root) {
+        hw.shown = true;
+        redraw(root);
+        return;
+    }
     if (!hw.shown) {
         // Wayland won't map an xdg_surface until a buffer is committed after show/configure,
-        // so show first, present immediately, and re-present on EXPOSED if configure lands later.
+        // so show first, wait for configure on wl_shm, present immediately, and re-present on EXPOSED.
         if (!SDL_ShowWindow(hw.win)) {
             log_line("sdl", std::string("show window: ") + SDL_GetError());
             return;
         }
+#ifdef LSM_HAVE_WAYLAND_SHM
+        if (hw.shm && wl_shm_ && wl_shm_->dpy) wl_display_roundtrip(wl_shm_->dpy);
+#endif
         hw.shown = true;
         redraw(hw);
         if (!hw.popup) {
@@ -1109,7 +1510,7 @@ bool SdlPresenter::pointer_target(uint32_t& wid, double& x, double& y) const {
     if (target != wid) {
         wid = target;
         const auto& layer = wins_.at(wid);
-        if (inside && layer.tex && layer.g.w > 0 && layer.g.h > 0 &&
+        if (inside && layer.has_frame() && layer.g.w > 0 && layer.g.h > 0 &&
             inline_rect(layer).to_local(layer.g, x, y)) return true;
         x = y = -1;
         return false;
@@ -1121,7 +1522,7 @@ bool SdlPresenter::pointer_target(uint32_t& wid, double& x, double& y) const {
     int hit_z = -1;
     double hit_x = x, hit_y = y;
     for (const auto& [id, layer] : wins_) {
-        if (layer.inline_root != wid || layer.dismissed || !layer.tex || layer.g.z < hit_z ||
+        if (layer.inline_root != wid || layer.dismissed || !layer.has_frame() || layer.g.z < hit_z ||
             layer.g.kind == WindowKind::Tooltip || layer.g.kind == WindowKind::Overlay ||
             layer.g.w <= 0 || layer.g.h <= 0) continue;
         double lx = x, ly = y;
@@ -1182,7 +1583,12 @@ void SdlPresenter::dismiss_outside(uint32_t wid) {
         hw.dismissed = true;
         hw.dismissed_ms = now_ms();
         streamer_->dismiss_popup(id);
-        if (hw.win) SDL_HideWindow(hw.win);
+        if (hw.win) {
+            SDL_HideWindow(hw.win);
+#ifdef LSM_HAVE_WAYLAND_SHM
+            if (hw.shm) { hw.shm->slots[0].reset(); hw.shm->slots[1].reset(); }
+#endif
+        }
         else if (hw.inline_root) redraw_roots.insert(hw.inline_root);
     }
     for (uint32_t r : redraw_roots)

@@ -618,7 +618,11 @@ final class WindowScene {
             _ = AXUIElementSetAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, win.element)
             _ = AXUIElementSetAttributeValue(win.element, kAXMainAttribute as CFString, kCFBooleanTrue)
         }
-        return keyboard(wid)
+        let ok = keyboard(wid)
+        if ok {
+            keyFocus = node.kind == .overlay ? node.parent : wid
+        }
+        return ok
     }
 
     func resize(_ wid: CGWindowID, to requested: CGSize) -> Bool {
@@ -682,6 +686,19 @@ final class WindowScene {
 
     func isDescendant(_ child: CGWindowID, of ancestor: CGWindowID) -> Bool {
         ancestor != 0 && child != ancestor && anchored(child, to: ancestor)
+    }
+
+    // Fast in-memory focus check (0.01ms, zero XPC/AX IPC) for high-frequency CGEventPost
+    // input (move/scroll/evkey/btn). Falls back to synchronous AX verification only when
+    // cached keyFocus does not already authorize `wid`.
+    func fastKeyboard(_ wid: CGWindowID) -> Bool {
+        guard let node = nodes[wid], node.kind != .tooltip, !blocked(wid) else { return false }
+        if keyFocus != 0 {
+            if keyFocus == wid { return true }
+            if (node.kind == .menu || node.kind == .suggestion || node.modal) && anchored(wid, to: keyFocus) { return true }
+            if let f = nodes[keyFocus], (f.kind == .menu || f.kind == .suggestion), anchored(keyFocus, to: wid) { return true }
+        }
+        return keyboard(wid)
     }
 
     func keyboard(_ wid: CGWindowID) -> Bool {

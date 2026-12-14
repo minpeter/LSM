@@ -53,43 +53,88 @@ final class CaptureService {
         return config
     }
 
+    private static func screenshotConfiguration(size: CGSize, pointPixelScale: CGFloat) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        let scale = min(max(pointPixelScale, 1), 4096 / max(size.width, size.height))
+        config.width = max(1, Int((size.width * scale).rounded()))
+        config.height = max(1, Int((size.height * scale).rounded()))
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.colorSpaceName = CGColorSpace.sRGB
+        config.includeChildWindows = false
+        config.ignoreShadowsSingleWindow = true
+        config.ignoreGlobalClipSingleWindow = true
+        config.shouldBeOpaque = false
+        config.showsCursor = false
+        return config
+    }
+
     // Seed an initial frame via SCScreenshotManager so static menus, nested submenus,
-    // toolbar popovers, and newly resized windows render immediately instead of sitting
-    // at frames:0 waiting for ScreenCaptureKit to observe a post-start repaint.
-    private static func seedFrame(id: CGWindowID, token: UUID, filter: FilterBox,
-                                  config: ConfigBox, mailbox: VideoMailbox) async {
+    // toolbar popovers, and newly opened Chromium popups render immediately instead of sitting
+    // at frames:0 while SCStream waits for a post-start repaint or gets suspended (frameStatus=4).
+    private nonisolated static func seedFrame(id: CGWindowID, token: UUID, filter: FilterBox,
+                                              config: ConfigBox, mailbox: VideoMailbox, log: Logger) async {
         do {
             let image = try await SCScreenshotManager.captureImage(
                 contentFilter: filter.filter, configuration: config.config)
             if let pixels = WindowOutput.pixelBuffer(from: image) {
                 mailbox.push(Capture(buffer: pixels), id: id, token: token)
+                return
             }
-        } catch {}
+            log.warning("seedFrame pixelBuffer nil wid=\(id) size=\(image.width)x\(image.height) bpc=\(image.bitsPerComponent) cs=\(String(describing: image.colorSpace?.name), privacy: .public)")
+        } catch {
+            log.warning("seedFrame captureImage wid=\(id) failed: \(error.localizedDescription, privacy: .public)")
+        }
+        do {
+            let sample = try await SCScreenshotManager.captureSampleBuffer(
+                contentFilter: filter.filter, configuration: config.config)
+            if let pixels = sample.imageBuffer,
+               CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_32BGRA {
+                mailbox.push(Capture(buffer: pixels), id: id, token: token)
+            } else {
+                let fmt = sample.imageBuffer.map { CVPixelBufferGetPixelFormatType($0) } ?? 0
+                log.warning("seedFrame captureSampleBuffer unusable wid=\(id) fmt=\(fmt)")
+            }
+        } catch {
+            log.warning("seedFrame captureSampleBuffer wid=\(id) failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
-    private func scheduleSeed(id: CGWindowID, token: UUID, delayMs: Int, maxStreamFrames: Int) {
+    private func scheduleSeed(id: CGWindowID, token: UUID, delayMs: Int, maxStreamFrames: Int, skipIfHasFrame: Bool = true) {
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(delayMs))
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
             guard let self, let box = self.mailbox, !box.stopped,
                   let activeValue = self.active[id], activeValue.token == token,
                   activeValue.output.streamFrames <= maxStreamFrames,
+                  !(skipIfHasFrame && box.hasFrame(for: id, token: token)),
                   let node = self.scene.nodes[id] else { return }
             let filter = FilterBox(filter: SCContentFilter(desktopIndependentWindow: node.source))
             let scale = CGFloat(filter.filter.pointPixelScale)
-            let config = ConfigBox(config: Self.configuration(
-                size: node.bounds.size, pointPixelScale: scale, fps: activeValue.fps))
-            await Self.seedFrame(id: id, token: token, filter: filter, config: config, mailbox: box)
+            let config = ConfigBox(config: Self.screenshotConfiguration(
+                size: node.bounds.size, pointPixelScale: scale))
+            let log = self.log
+            // Execute SCScreenshotManager + sRGB pixelBuffer conversion + mailbox.push()
+            // completely off @MainActor so popup frame delivery can never be delayed by UI work.
+            Task.detached(priority: .userInitiated) {
+                await Self.seedFrame(id: id, token: token, filter: filter, config: config, mailbox: box, log: log)
+            }
         }
     }
 
     private let scene = WindowScene()
     private let waker = SceneWaker()
+    private let guestInput = GuestInput()
     private let log = Logger(subsystem: "org.lsm.capture", category: "capture")
     private let samples = DispatchQueue(label: "org.lsm.capture.samples", qos: .userInitiated)
     private var active: [CGWindowID: Active] = [:]
     private var failed: [CGWindowID: FailureState] = [:]
     private var mailbox: VideoMailbox?
     private var clipCount = 0
+    private var lastActivity = Date()
+    private var lastThrottleDown = Date.distantPast
+    private var idlePixelTimes: [Date] = []
+    private var isIdleThrottled = false
     // Protocol 2 (Linux asks with "VIDEO 2"): regions instead of whole frames, 60 frames a
     // second, and the keyboard focus. Protocol 1 is what LSM before it understands.
     private var version = 1
@@ -97,23 +142,61 @@ final class CaptureService {
         guard let name = MTLCreateSystemDefaultDevice()?.name.lowercased() else { return true }
         return name.contains("llvmpipe") || name.contains("swiftshader") || name.contains("lavapipe")
     }()
-    private func targetFps(for id: CGWindowID, currentFps: Int32? = nil) -> Int32 {
+
+    private func noteRealPixels(substantial: Bool) {
+        // Ignore tiny <=5-tile repaints (e.g. blinking cursor carets) so they never prevent
+        // entering idle throttle or oscillate SCStream out of 2fps idle.
+        guard substantial else { return }
+        let now = Date()
+        if !isIdleThrottled {
+            lastActivity = now
+            return
+        }
+        // Require >=5.0s dwell after throttling down and a sustained burst (>=3 substantial
+        // frames in 2.0s) before unthrottling on background pixels alone.
+        if now.timeIntervalSince(lastThrottleDown) < 5.0 { return }
+        idlePixelTimes.append(now)
+        idlePixelTimes.removeAll { now.timeIntervalSince($0) > 2.0 }
+        if idlePixelTimes.count >= 3 {
+            idlePixelTimes.removeAll(keepingCapacity: true)
+            lastActivity = now
+            isIdleThrottled = false
+            // FPS-only wake: restore stream FPS without triggering SCShareableContent burst.
+            waker.kick(scene: false)
+        }
+    }
+
+    private func noteUserActivity(sceneWake: Bool = false) {
+        lastActivity = Date()
+        idlePixelTimes.removeAll(keepingCapacity: true)
+        if isIdleThrottled {
+            isIdleThrottled = false
+            waker.kick(scene: sceneWake)
+        } else if sceneWake {
+            waker.kick(scene: true)
+        }
+    }
+
+    private func targetFps(for id: CGWindowID, currentFps: Int32? = nil, idle: Bool = false) -> Int32 {
         if let raw = ProcessInfo.processInfo.environment["LSM_CAPTURE_FPS"], let v = Int32(raw), (1...120).contains(v) {
             return v
         }
         guard version >= 2 else { return 20 }
-        // ScreenCaptureKit already suspends static streams natively (frameStatus=.idle);
-        // never call updateConfiguration() on an idle timer or replayd/ControlCenter will thrash.
         let node = scene.nodes[id]
+        if node?.kind == .menu { return isSoftwareGPU ? 30 : 60 }
         if scene.keyFocus == 0 {
-            if node?.kind == .menu { return isSoftwareGPU ? 30 : 60 }
-            if let currentFps { return currentFps }
-            return isSoftwareGPU ? 6 : 15
+            if idle { return 1 }
+            let floor: Int32 = isSoftwareGPU ? 6 : 15
+            if let currentFps, currentFps >= floor { return currentFps }
+            return floor
         }
         let focused = (id == scene.keyFocus ||
                        scene.isDescendant(id, of: scene.keyFocus) ||
-                       scene.isDescendant(scene.keyFocus, of: id) ||
-                       node?.kind == .menu)
+                       scene.isDescendant(scene.keyFocus, of: id))
+        if idle {
+            if isSoftwareGPU { return focused ? 2 : 1 }
+            return focused ? 4 : 1
+        }
         if isSoftwareGPU { return focused ? 30 : 6 }
         return focused ? 60 : 15
     }
@@ -160,26 +243,68 @@ final class CaptureService {
         }
     }
 
-    private func input(_ line: String) -> String {
+    private func input(_ line: String) async -> String {
         guard let mailbox, !mailbox.stopped else { return "NO" }
         let parts = line.split(separator: " ")
-        if parts.first == "wake" { return "OK" }
+        guard let cmd = parts.first else { return "NO" }
+        if cmd == "wake" {
+            noteUserActivity()
+            return "OK"
+        }
+        if cmd == "evrel" {
+            noteUserActivity()
+            return guestInput.releaseAll()
+        }
         guard parts.count >= 2, let id = CGWindowID(parts[1]) else { return "NO" }
-        // A click or a focus change can open a menu or a window: look at the scene right after.
-        if parts[0] != "key" { waker.kick() }
-        switch parts[0] {
-        case "focus": return scene.focus(id) ? "OK" : "NO"
-        case "key": return scene.keyboard(id) ? "OK" : "NO"
-        case "close": return scene.close(id) ? "OK" : "NO"
-        case "dismiss": return scene.dismiss(id) ? "OK" : "NO"
+        switch cmd {
+        case "focus":
+            noteUserActivity(sceneWake: true)
+            return scene.focus(id) ? "OK" : "NO"
+        case "key":
+            noteUserActivity()
+            return scene.fastKeyboard(id) ? "OK" : "NO"
+        case "close":
+            noteUserActivity(sceneWake: true)
+            return scene.close(id) ? "OK" : "NO"
+        case "dismiss":
+            noteUserActivity(sceneWake: true)
+            return scene.dismiss(id) ? "OK" : "NO"
         case "resize":
+            noteUserActivity(sceneWake: true)
             guard parts.count == 4, let width = Int(parts[2]), let height = Int(parts[3]),
                   (1...32768).contains(width), (1...32768).contains(height) else { return "NO" }
             return scene.resize(id, to: CGSize(width: width, height: height)) ? "OK" : "NO"
         case "point":
+            noteUserActivity(sceneWake: true)
             guard parts.count == 4, let x = Int(parts[2]), let y = Int(parts[3]),
                   let p = scene.point(id, x: x, y: y) else { return "NO" }
             return "OK \(Int(p.x)) \(Int(p.y))"
+        case "scroll":
+            noteUserActivity()
+            guard parts.count == 6, let x = Int(parts[2]), let y = Int(parts[3]),
+                  let dxRaw = Double(parts[4]), let dyRaw = Double(parts[5]) else { return "NO" }
+            let dx = Int32(clamping: Int(dxRaw.rounded()))
+            let dy = Int32(clamping: Int(dyRaw.rounded()))
+            return guestInput.scroll(scene: scene, wid: id, x: x, y: y, dx: dx, dy: dy)
+        case "btn":
+            noteUserActivity(sceneWake: true)
+            guard parts.count == 6, let x = Int(parts[2]), let y = Int(parts[3]),
+                  let button = Int(parts[4]), let downInt = Int(parts[5]),
+                  (0...1).contains(downInt) else { return "NO" }
+            return await guestInput.button(scene: scene, wid: id, x: x, y: y, button: button, down: downInt == 1)
+        case "move":
+            noteUserActivity()
+            guard parts.count == 4, let x = Int(parts[2]), let y = Int(parts[3]) else { return "NO" }
+            return guestInput.move(scene: scene, wid: id, x: x, y: y)
+        case "evkey":
+            guard parts.count == 4, let downInt = Int(parts[3]), (0...1).contains(downInt) else { return "NO" }
+            let qcode = String(parts[2])
+            let down = downInt == 1
+            // Wake scene promptly on Command shortcuts (e.g. Cmd+F / Cmd+L), Esc, or Return so
+            // newly opened/dismissed popups are enumerated within 80ms instead of waiting 3s.
+            let shouldWakeScene = down && (guestInput.hasCommandModifier || qcode == "esc" || qcode == "ret")
+            noteUserActivity(sceneWake: shouldWakeScene)
+            return guestInput.key(scene: scene, wid: id, qcode: qcode, down: down)
         default: return "NO"
         }
     }
@@ -203,16 +328,26 @@ final class CaptureService {
             _ = peer.send("E this macOS version cannot match Accessibility windows to capture IDs")
             return
         }
-        let box = VideoMailbox(partial: version >= 2) { [weak self] in
-            Task { @MainActor in self?.waker.kick() }
-        }
+        lastActivity = Date()
+        lastThrottleDown = .distantPast
+        idlePixelTimes.removeAll(keepingCapacity: true)
+        isIdleThrottled = false
+        let box = VideoMailbox(
+            partial: version >= 2,
+            onFinish: { [weak self] in
+                Task { @MainActor in self?.waker.kick(scene: true) }
+            },
+            onRealPixels: { [weak self] substantial in
+                Task { @MainActor in self?.noteRealPixels(substantial: substantial) }
+            }
+        )
         mailbox = box
         DispatchQueue.global(qos: .userInitiated).async { box.write(to: peer) }
         var previous = ""
         clipCount = NSPasteboard.general.changeCount
         let clipTask = Task { @MainActor [weak self] in
             while !Task.isCancelled && !box.stopped {
-                try? await Task.sleep(for: .milliseconds(200))
+                try? await Task.sleep(for: .milliseconds(350))
                 guard !Task.isCancelled && !box.stopped, let self else { break }
                 self.pollClipboard(box)
             }
@@ -222,41 +357,57 @@ final class CaptureService {
         var burst = Date.distantPast
         var lastPacket = ""
         var lastObserverRefresh = Date.distantPast
+        var skipSceneEnum = false
         waker.start()
         while !box.stopped {
-            do {
-                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-                errors = 0
-                scene.update(content.windows)
-                if Date().timeIntervalSince(lastObserverRefresh) >= 5.0 {
-                    lastObserverRefresh = Date()
-                    let visiblePids = Set(scene.nodes.values.map(\.pid))
-                    waker.refreshObservers(extraPids: visiblePids)
+            if skipSceneEnum {
+                skipSceneEnum = false
+                await reconcileFpsOnly()
+            } else {
+                do {
+                    let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                    errors = 0
+                    scene.update(content.windows)
+                    if Date().timeIntervalSince(lastObserverRefresh) >= 5.0 {
+                        lastObserverRefresh = Date()
+                        let visiblePids = Set(scene.nodes.values.map(\.pid))
+                        waker.refreshObservers(extraPids: visiblePids)
+                    }
+                    let display = CGDisplayBounds(CGMainDisplayID())
+                    var packet = "S \(Int(display.width)) \(Int(display.height))\nW " +
+                        scene.order.compactMap { scene.nodes[$0]?.description }.joined(separator: ";")
+                    if version >= 2 { packet += "\nP \(scene.keyFocus)" }
+                    await reconcile(box, scenePacket: packet, previous: &previous)
+                    pollClipboard(box)
+                } catch {
+                    errors += 1
+                    log.error("Window enumeration: \(error.localizedDescription, privacy: .public)")
+                    if errors >= 3 {
+                        box.report("Window enumeration failed: \(error.localizedDescription)")
+                        break
+                    }
                 }
-                let display = CGDisplayBounds(CGMainDisplayID())
-                var packet = "S \(Int(display.width)) \(Int(display.height))\nW " +
-                    scene.order.compactMap { scene.nodes[$0]?.description }.joined(separator: ";")
-                if version >= 2 { packet += "\nP \(scene.keyFocus)" }
-                await reconcile(box, scenePacket: packet, previous: &previous)
-                pollClipboard(box)
-            } catch {
-                errors += 1
-                log.error("Window enumeration: \(error.localizedDescription, privacy: .public)")
-                if errors >= 3 {
-                    box.report("Window enumeration failed: \(error.localizedDescription)")
-                    break
+                // After a scene change, look again soon: a window can be reported before
+                // WindowServer lists it on screen.
+                if previous != lastPacket {
+                    burst = Date(timeIntervalSinceNow: 1.5)
+                    noteUserActivity()
                 }
+                lastPacket = previous
             }
-            // After a change, look again soon: a window can be reported before WindowServer lists
-            // it on screen. Otherwise sleep until something changes.
-            if previous != lastPacket { burst = Date(timeIntervalSinceNow: 1.5) }
-            lastPacket = previous
             let menuOpen = active.keys.contains { scene.nodes[$0]?.kind == .menu }
-            let waitMs = burst > Date() ? 80 : (menuOpen ? 160 : 1500)
-            if await waker.wait(waitMs) { burst = Date(timeIntervalSinceNow: 1.5) }
+            let waitMs = burst > Date() ? 80 : (menuOpen ? 160 : (isIdleThrottled ? 3000 : 1500))
+            let wake = await waker.wait(waitMs)
+            if wake == .scene {
+                burst = Date(timeIntervalSinceNow: 1.5)
+            } else if wake == .fps {
+                skipSceneEnum = true
+            }
         }
         clipTask.cancel()
         waker.stop()
+        _ = guestInput.releaseAll()
+        isIdleThrottled = false
         box.finish()
         let tearingDown = active.values.map { StreamBox(stream: $0.stream, output: $0.output) }
         active.removeAll()
@@ -282,6 +433,9 @@ final class CaptureService {
         var starting: [(CGWindowID, UUID, StreamBox, FilterBox, ConfigBox)] = []
         var stopping: [StreamBox] = []
         var resizing: [(CGWindowID, UUID, StreamBox, ConfigBox, Bool)] = []
+        let menuOpen = scene.nodes.values.contains { $0.kind == .menu }
+        let idleThrottled = !menuOpen && Date().timeIntervalSince(lastActivity) >= 3.0
+        var throttledDown = false
         for (id, value) in active {
             guard let node = scene.nodes[id] else {
                 active.removeValue(forKey: id)
@@ -292,9 +446,12 @@ final class CaptureService {
             let currentScale = CGFloat(SCContentFilter(desktopIndependentWindow: node.source).pointPixelScale)
             // A window being resized keeps its stream: restarting it for every new size would
             // deliver no frames at all while an edge is dragged.
-            let wantFps = targetFps(for: id, currentFps: value.fps)
+            let wantFps = targetFps(for: id, currentFps: value.fps, idle: idleThrottled)
             let sizeChanged = size != value.dimensions || currentScale != value.pointPixelScale
             if sizeChanged || wantFps != value.fps {
+                if idleThrottled && wantFps < value.fps {
+                    throttledDown = true
+                }
                 active[id]?.dimensions = size
                 active[id]?.fps = wantFps
                 active[id]?.pointPixelScale = currentScale
@@ -313,7 +470,7 @@ final class CaptureService {
             let filter = SCContentFilter(desktopIndependentWindow: node.source)
             let size = node.bounds.size
             let pointPixelScale = CGFloat(filter.pointPixelScale)
-            let wantFps = targetFps(for: id)
+            let wantFps = targetFps(for: id, idle: idleThrottled)
             let config = Self.configuration(size: size, pointPixelScale: pointPixelScale, fps: wantFps)
             let token = UUID()
             let output = WindowOutput(id: id, token: token, mailbox: box) { [weak self] id, token, error in
@@ -355,6 +512,12 @@ final class CaptureService {
             }
         }
 
+        if throttledDown {
+            lastThrottleDown = Date()
+            idlePixelTimes.removeAll(keepingCapacity: true)
+        }
+        isIdleThrottled = idleThrottled
+
         if !resizing.isEmpty {
             let resizeFailures = await withTaskGroup(of: (CGWindowID, UUID, StreamBox)?.self) { group in
                 for (id, token, item, cfg, _) in resizing {
@@ -375,14 +538,24 @@ final class CaptureService {
                 }
                 return failedItems
             }
+            if throttledDown {
+                lastThrottleDown = Date()
+            }
             for (id, token, _) in resizeFailures {
                 guard active[id]?.token == token else { continue }
                 active.removeValue(forKey: id)
                 waker.kick()
             }
-
         }
         if !starting.isEmpty {
+            // Kick off immediate screenshot seeds for popups/menus/dialogs in parallel with
+            // startCapture() (which can take ~1s on llvmpipe) so frame 0 renders without delay.
+            for (id, token, _, _, _) in starting {
+                if let kind = scene.nodes[id]?.kind, kind != .document {
+                    scheduleSeed(id: id, token: token, delayMs: 20, maxStreamFrames: 0)
+                    scheduleSeed(id: id, token: token, delayMs: 450, maxStreamFrames: 0)
+                }
+            }
             let startResults = await withTaskGroup(of: (CGWindowID, UUID, (any Error)?).self) { group in
                 for (id, token, item, _, _) in starting {
                     group.addTask {
@@ -406,14 +579,62 @@ final class CaptureService {
                     // If SCStream has not delivered a frame within 200ms (e.g. a static menu,
                     // nested submenu, or toolbar popover that finished painting before startCapture),
                     // seed one frame via SCScreenshotManager without contending with startCapture().
-                    scheduleSeed(id: id, token: token, delayMs: 200, maxStreamFrames: 0)
-                    // For newly opened document windows (e.g. Settings shell before WebUI paints),
-                    // also do one 650ms fallback snapshot only if SCStream stalled at <=1 frame.
+                    // Document windows seed after startCapture(); non-document popups already
+                    // launched detached seeds at 20ms and 450ms in parallel with startCapture().
                     if scene.nodes[id]?.kind == .document {
-                        scheduleSeed(id: id, token: token, delayMs: 650, maxStreamFrames: 1)
+                        scheduleSeed(id: id, token: token, delayMs: 200, maxStreamFrames: 0)
+                        scheduleSeed(id: id, token: token, delayMs: 650, maxStreamFrames: 1, skipIfHasFrame: false)
                     }
                 }
             }
+        }
+    }
+
+    // Fast FPS-only reconfiguration on idle->active wake without running SCShareableContent XPC.
+    private func reconcileFpsOnly() async {
+        let menuOpen = scene.nodes.values.contains { $0.kind == .menu }
+        let idleThrottled = !menuOpen && Date().timeIntervalSince(lastActivity) >= 3.0
+        var updating: [(CGWindowID, UUID, StreamBox, ConfigBox)] = []
+        var throttledDown = false
+        for (id, value) in active {
+            let wantFps = targetFps(for: id, currentFps: value.fps, idle: idleThrottled)
+            if wantFps != value.fps {
+                if idleThrottled && wantFps < value.fps { throttledDown = true }
+                active[id]?.fps = wantFps
+                let config = Self.configuration(size: value.dimensions, pointPixelScale: value.pointPixelScale, fps: wantFps)
+                updating.append((id, value.token, StreamBox(stream: value.stream, output: value.output), ConfigBox(config: config)))
+            }
+        }
+        if throttledDown {
+            lastThrottleDown = Date()
+            idlePixelTimes.removeAll(keepingCapacity: true)
+        }
+        isIdleThrottled = idleThrottled
+        guard !updating.isEmpty else { return }
+        let failures = await withTaskGroup(of: (CGWindowID, UUID)?.self) { group in
+            for (id, token, item, cfg) in updating {
+                group.addTask {
+                    do {
+                        try await item.stream.updateConfiguration(cfg.config)
+                        return nil
+                    } catch {
+                        try? item.stream.removeStreamOutput(item.output, type: .screen)
+                        try? await item.stream.stopCapture()
+                        return (id, token)
+                    }
+                }
+            }
+            var failedItems: [(CGWindowID, UUID)] = []
+            for await result in group {
+                if let result { failedItems.append(result) }
+            }
+            return failedItems
+        }
+        if throttledDown { lastThrottleDown = Date() }
+        for (id, token) in failures {
+            guard active[id]?.token == token else { continue }
+            active.removeValue(forKey: id)
+            waker.kick(scene: true)
         }
     }
 

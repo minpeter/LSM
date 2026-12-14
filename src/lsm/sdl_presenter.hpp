@@ -65,6 +65,10 @@ private:
         bool dismissed = false;
         int64_t dismissed_ms = 0;
         std::vector<uint8_t> last_px;   // non-normal windows: preserved across inline <-> popup flips
+        std::vector<uint8_t> shm_px;    // wl_shm software path: latest premultiplied BGRA frame
+        struct WlShmSurface;
+        std::shared_ptr<WlShmSurface> shm;
+        bool has_frame() const { return tex != nullptr || !shm_px.empty(); }
         std::string hypr_addr;       // Hyprland's address for it (resizes go through hyprctl)
         bool addr_pending = false;   // being looked up
         double scale = 1;            // pixels per runtime point
@@ -147,6 +151,13 @@ private:
 
     bool tiling_ = false;
     bool inline_modals_ = true;
+    std::string renderer_name_;
+    bool renderer_logged_ = false;
+    bool use_wl_shm_ = false;
+    struct WlShmGlobals;
+    std::unique_ptr<WlShmGlobals> wl_shm_;
+    bool ensure_wl_shm(SDL_Window* win);
+    void redraw_wl_shm(HostWin& hw);
     std::mutex tile_mu_;
     std::condition_variable tile_cv_;
     bool tile_kick_ = false, tile_stop_ = false;
@@ -162,5 +173,21 @@ private:
 
 // SDL scancode -> QEMU qcode (physical key). Ctrl acts as Command, like on Windows.
 const char* scancode_to_qcode(SDL_Scancode sc);
+
+// 2D renderer auto-selection: avoids Mesa llvmpipe (150+ MB RSS, 12 idle threads) when no HW DRM GPU exists.
+bool is_software_drm_vendor(const std::string& vendor);
+bool has_hardware_drm_render_node(const std::string& drm_dir = "/sys/class/drm");
+std::string preferred_sdl_renderer(const std::string& env_override, bool has_hw_drm,
+                                   bool always_software_env = false);
+SDL_Renderer* create_best_renderer(SDL_Window* win, const std::string& preferred,
+                                   std::string* chosen_name = nullptr);
+
+// Pure CPU BGRA blitting & Porter-Duff compositing used by the zero-EGL Wayland wl_shm path.
+void blit_bgra_copy(uint8_t* dst, int dst_w, int dst_h, const SDL_FRect& dst_rect,
+                    const uint8_t* src, int src_w, int src_h);
+void composite_bgra_straight(uint8_t* dst, int dst_w, int dst_h, int ox, int oy,
+                             const uint32_t* src, int src_w, int src_h);
+void composite_bgra_premul(uint8_t* dst, int dst_w, int dst_h, const SDL_FRect& dst_rect,
+                           const uint8_t* src, int src_w, int src_h);
 
 } // namespace lsm::lnx

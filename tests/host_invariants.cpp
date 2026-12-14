@@ -3,8 +3,13 @@
 #include "sdl_presenter.hpp"
 #include "streamer.hpp"
 
+#include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <limits>
+#include <unistd.h>
 #include <set>
 #include <string>
 #include <vector>
@@ -170,6 +175,204 @@ int main() {
         const auto first = cmd.find("wheel-down");
         check(first != std::string::npos && cmd.find("wheel-down", first + 1) == std::string::npos,
               "No QMP command may contain two events for the same wheel button");
+    }
+
+    // 7. Smooth scroll pixel-delta conversion (scale 36 px/tick, clamp +/-1200, non-zero rounding).
+    check(scroll_delta_px(0.0) == 0, "scroll_delta_px(0) == 0");
+    check(scroll_delta_px(std::numeric_limits<double>::quiet_NaN()) == 0, "scroll_delta_px(NaN) == 0");
+    check(scroll_delta_px(std::numeric_limits<double>::infinity()) == 0, "scroll_delta_px(Inf) == 0");
+    check(scroll_delta_px(1.0) == 36 && scroll_delta_px(-1.0) == -36, "scroll_delta_px(+/-1) == +/-36");
+    check(scroll_delta_px(0.25) == 9 && scroll_delta_px(-0.25) == -9, "scroll_delta_px(+/-0.25) == +/-9");
+    check(scroll_delta_px(0.005) == 1 && scroll_delta_px(-0.005) == -1,
+          "scroll_delta_px rounds tiny non-zero trackpad deltas to +/-1");
+    check(scroll_delta_px(100.0) == 1200 && scroll_delta_px(-100.0) == -1200,
+          "scroll_delta_px clamps extreme flings to +/-1200");
+
+    // 8. CGEventPost INPUT 1 wire protocol & QMP fallback classification.
+    check(format_guest_scroll(67, 120, 340, -18, 36) == "scroll 67 120 340 -18 36",
+          "format_guest_scroll wire syntax");
+    check(format_guest_button(67, 120, 340, 0, true) == "btn 67 120 340 0 1" &&
+          format_guest_button(67, 120, 340, 2, false) == "btn 67 120 340 2 0",
+          "format_guest_button wire syntax");
+    check(format_guest_move(67, 120, 340) == "move 67 120 340",
+          "format_guest_move wire syntax");
+    check(format_guest_key(67, "a", true) == "evkey 67 a 1" &&
+          format_guest_key(67, "meta_l", false) == "evkey 67 meta_l 0",
+          "format_guest_key wire syntax");
+    check(should_use_guest_key("a", true, 2), "normal keys use guest CGEventPost on protocol 2");
+    check(!should_use_guest_key("caps_lock", true, 2),
+          "caps_lock must bypass guest CGEventPost so QMP HID handles 120ms 한/영 toggle");
+    check(!should_use_guest_key("a", true, 1) && !should_use_guest_key("a", false, 2),
+          "guest CGEventPost disabled on protocol < 2 or when unsupported");
+    check(classify_guest_key_reply("OK") == GuestReplyAction::Done &&
+          classify_guest_key_reply("SEC") == GuestReplyAction::FallbackQmp &&
+          classify_guest_key_reply("") == GuestReplyAction::FallbackQmp &&
+          classify_guest_key_reply("NO") == GuestReplyAction::Reject,
+          "classify_guest_key_reply routes SEC/empty to QMP and NO to Reject");
+    check(classify_guest_pointer_reply("OK") == GuestReplyAction::Done &&
+          classify_guest_pointer_reply("SEC") == GuestReplyAction::FallbackQmp &&
+          classify_guest_pointer_reply("NO") == GuestReplyAction::FallbackQmp &&
+          classify_guest_pointer_reply("") == GuestReplyAction::FallbackQmp,
+          "classify_guest_pointer_reply falls back to QMP on SEC/NO/empty");
+
+    // 9. Software 2D renderer auto-selection & SDL3 "software" blend mode verification.
+    check(is_software_drm_vendor("0x1af4\n") && is_software_drm_vendor("0x1234") &&
+          is_software_drm_vendor("0x1b36") && is_software_drm_vendor("0x15ad") &&
+          is_software_drm_vendor(""),
+          "VirtIO/QEMU/QXL/VMware/empty DRM vendors classify as software");
+    check(!is_software_drm_vendor("0x8086\n") && !is_software_drm_vendor("0x1002\n") &&
+          !is_software_drm_vendor("0x10de\n"),
+          "Intel/AMD/NVIDIA DRM vendors classify as hardware");
+    check(preferred_sdl_renderer("", false) == "software",
+          "No HW DRM render node defaults to SDL software renderer");
+    check(preferred_sdl_renderer("auto", false) == "software",
+          "LSM_RENDERER=auto without HW DRM defaults to software");
+    check(preferred_sdl_renderer("", true).empty(),
+          "HW DRM render node leaves renderer auto (nullptr)");
+    check(preferred_sdl_renderer("", true, true) == "software",
+          "LIBGL_ALWAYS_SOFTWARE forces software renderer");
+    check(preferred_sdl_renderer("opengl", false) == "opengl" &&
+          preferred_sdl_renderer("software", true) == "software",
+          "Explicit LSM_RENDERER override always wins");
+
+    // Test has_hardware_drm_render_node() against synthetic sysfs directories.
+    {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / ("lsm-drm-test-" + std::to_string(getpid()));
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        fs::create_directories(base / "renderD128/device");
+        std::ofstream(base / "renderD128/device/vendor") << "0x1af4\n";
+        check(!has_hardware_drm_render_node(base.string()),
+              "VirtIO-only renderD128 reports no hardware DRM render node");
+        fs::create_directories(base / "renderD129/device");
+        std::ofstream(base / "renderD129/device/vendor") << "0x1002\n";
+        check(has_hardware_drm_render_node(base.string()),
+              "Adding AMD renderD129 reports hardware DRM render node");
+        fs::remove_all(base, ec);
+    }
+
+    // Verify SDL3 "software" renderer supports ARGB8888 + BLEND_PREMULTIPLIED cleanly headless.
+    {
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+        check(SDL_Init(SDL_INIT_VIDEO), "SDL_Init(dummy) succeeds for software renderer check");
+        SDL_Window* win = SDL_CreateWindow("lsm-sw-test", 32, 32, SDL_WINDOW_HIDDEN);
+        check(win != nullptr, "SDL_CreateWindow succeeds");
+        std::string chosen;
+        SDL_Renderer* ren = create_best_renderer(win, "software", &chosen);
+        check(ren != nullptr && chosen == "software",
+              "create_best_renderer selects SDL3 software renderer");
+        SDL_Texture* tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 32, 32);
+        check(tex != nullptr, "SDL3 software renderer creates ARGB8888 streaming texture");
+        check(SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE), "software renderer supports BLENDMODE_NONE");
+        check(SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND), "software renderer supports BLENDMODE_BLEND");
+        check(SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND_PREMULTIPLIED),
+              "software renderer supports BLENDMODE_BLEND_PREMULTIPLIED");
+        SDL_BlendMode bm = SDL_BLENDMODE_NONE;
+        check(SDL_GetTextureBlendMode(tex, &bm) && bm == SDL_BLENDMODE_BLEND_PREMULTIPLIED,
+              "BLENDMODE_BLEND_PREMULTIPLIED sticks on software texture");
+        check(SDL_RenderClear(ren) && SDL_RenderTexture(ren, tex, nullptr, nullptr),
+              "software renderer blits premultiplied ARGB8888 texture cleanly");
+        SDL_DestroyTexture(tex);
+        SDL_DestroyRenderer(ren);
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+    }
+
+    // 10. apply_profile(): QEMU -vnc pruning in Independent mode + llvmpipe env auto-tuning.
+    {
+        const std::string in_sock = "/run/user/1000/lsm/lsm-default-in.sock";
+        const std::string cap_sock = "/run/user/1000/lsm/lsm-default-cap.sock";
+        const std::string vsock = "vhost-vsock-pci,guest-cid=5002061";
+
+        const std::string ind_args = build_qemu_extra_args(in_sock, cap_sock, vsock, false, true);
+        check(ind_args.find("-vnc") == std::string::npos,
+              "Independent mode omits redundant -vnc display");
+        check(ind_args.find(cap_sock) != std::string::npos && ind_args.find(vsock) != std::string::npos,
+              "Independent mode keeps QMP cap socket and vsock");
+
+        const std::string crop_args = build_qemu_extra_args(in_sock, cap_sock, vsock, true, true);
+        check(crop_args.find("-vnc 127.0.0.1:15,display=gfx") != std::string::npos,
+              "DesktopCrop/setup keeps -vnc display");
+
+        const std::string old_toml =
+            "extra_args = [\n"
+            "    \"-vnc\",\n"
+            "    \"127.0.0.1:15,display=gfx\",\n"
+            "    \"-qmp\",\n"
+            "    \"unix:/run/user/1000/lsm/lsm-default-cap.sock,server=on,wait=off\",\n"
+            "    \"-device\",\n"
+            "    \"vhost-vsock-pci,guest-cid=5002061\",\n"
+            "]\n"
+            "[extra_env]\n"
+            "REIMS_VGPU_WINDOW = \"0\"\n"
+            "LP_NUM_THREADS = \"6\"\n";
+        check(extra_args_need_update(old_toml, cap_sock, vsock, false, true),
+              "Independent mode triggers extra_args update to strip legacy -vnc");
+        check(!extra_args_need_update(old_toml, cap_sock, vsock, true, true),
+              "DesktopCrop accepts existing -vnc extra_args without churn");
+
+        const std::string ind_toml =
+            "extra_args = [\n"
+            "    \"-qmp\",\n"
+            "    \"unix:/run/user/1000/lsm/lsm-default-cap.sock,server=on,wait=off\",\n"
+            "    \"-device\",\n"
+            "    \"vhost-vsock-pci,guest-cid=5002061\",\n"
+            "]\n"
+            "[extra_env]\n"
+            "REIMS_VGPU_WINDOW = \"0\"\n"
+            "REIMS_VGPU_WINDOW_REFRESH_RATE = \"30\"\n"
+            "LP_NUM_THREADS = \"4\"\n";
+        check(!extra_args_need_update(ind_toml, cap_sock, vsock, false, true),
+              "Independent mode extra_args without -vnc needs no update");
+        check(extra_args_need_update(ind_toml, cap_sock, vsock, true, true),
+              "Switching back to DesktopCrop re-adds -vnc");
+
+        const std::string lvp_only =
+            "By default a VM gets the only GPU.\n"
+            " 1. llvmpipe (LLVM 23.1.5, 256 bits)  [10005:0000]  /usr/share/vulkan/icd.d/lvp_icd.json\n";
+        const std::string mixed_gpus =
+            " 1. AMD Radeon RX 7900  [1002:744c]  /usr/share/vulkan/icd.d/radeon_icd.json\n"
+            " 2. llvmpipe (LLVM 23.1.5, 256 bits)  [10005:0000]  /usr/share/vulkan/icd.d/lvp_icd.json\n";
+        check(is_software_vulkan_gpu_list(lvp_only), "llvmpipe-only GPU list detected as software Vulkan");
+        check(!is_software_vulkan_gpu_list(mixed_gpus), "HW GPU + llvmpipe is not software-only Vulkan");
+        check(!is_software_vulkan_gpu_list(""), "empty GPU list is not software Vulkan");
+
+        const auto updates = llvmpipe_env_updates(old_toml, true);
+        check(updates.size() == 2 &&
+              updates[0] == "REIMS_VGPU_WINDOW_REFRESH_RATE=30" &&
+              updates[1] == "LP_NUM_THREADS=4",
+              "llvmpipe tuning adds REFRESH_RATE=30 and lowers LP_NUM_THREADS=6 -> 4");
+        check(llvmpipe_env_updates(ind_toml, true).empty(),
+              "llvmpipe tuning is idempotent once env vars are set");
+        check(llvmpipe_env_updates(old_toml, false).empty(),
+              "HW Vulkan receives no llvmpipe env throttles");
+    }
+
+    // 11. Zero-EGL Wayland wl_shm CPU BGRA blit & Porter-Duff compositing invariants.
+    {
+        // 1:1 copy fast path
+        std::vector<uint8_t> src = {10, 20, 30, 255,  40, 50, 60, 255,
+                                    70, 80, 90, 255,  100, 110, 120, 255};
+        std::vector<uint8_t> dst(16, 0);
+        blit_bgra_copy(dst.data(), 2, 2, SDL_FRect{0, 0, 2, 2}, src.data(), 2, 2);
+        check(dst == src, "blit_bgra_copy 1:1 fast path copies exact BGRA pixels");
+
+        // Premultiplied SrcOver: 50% opaque red premul (B=0, G=0, R=128, A=128) over opaque blue (B=200, G=0, R=0, A=255)
+        std::vector<uint8_t> base = {200, 0, 0, 255};
+        std::vector<uint8_t> over = {0, 0, 128, 128};
+        composite_bgra_premul(base.data(), 1, 1, SDL_FRect{0, 0, 1, 1}, over.data(), 1, 1);
+        // inv = 127; B = 0 + (200*127 + 127)/255 = 100; R = 128; A = 128 + 127 = 255
+        check(base[0] == 100 && base[1] == 0 && base[2] == 128 && base[3] == 255,
+              "composite_bgra_premul matches exact Porter-Duff SrcOver");
+
+        // Straight-alpha traffic-light overlay over premultiplied base
+        std::vector<uint8_t> base2 = {0, 0, 0, 255};
+        // Straight ARGB: A=128, R=255, G=0, B=0 -> premul R ~= 128
+        const uint32_t straight_red = (128u << 24) | (255u << 16);
+        composite_bgra_straight(base2.data(), 1, 1, 0, 0, &straight_red, 1, 1);
+        check(base2[0] == 0 && base2[1] == 0 && base2[2] == 128 && base2[3] == 255,
+              "composite_bgra_straight premultiplies straight-alpha ARGB over BGRA");
     }
 
     std::cout << "host_invariants: all checks passed\n";

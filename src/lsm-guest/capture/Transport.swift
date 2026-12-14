@@ -179,6 +179,7 @@ final class VideoMailbox: @unchecked Sendable {
     private let condition = NSCondition()
     private let partial: Bool
     private let onFinish: (@Sendable () -> Void)?
+    private let onRealPixels: (@Sendable (Bool) -> Void)?
     private var allowed: [UInt32: UUID] = [:]
     private var frames: [UInt32: (capture: Capture, token: UUID)] = [:]
     private var order: [UInt32] = []
@@ -187,9 +188,12 @@ final class VideoMailbox: @unchecked Sendable {
     private var peerRef: Connection?
     private var lastActivity = ContinuousClock.now
 
-    init(partial: Bool, onFinish: (@Sendable () -> Void)? = nil) {
+    init(partial: Bool,
+         onFinish: (@Sendable () -> Void)? = nil,
+         onRealPixels: (@Sendable (Bool) -> Void)? = nil) {
         self.partial = partial
         self.onFinish = onFinish
+        self.onRealPixels = onRealPixels
     }
     private var scene: String?
     private var clipboard: String?
@@ -246,6 +250,12 @@ final class VideoMailbox: @unchecked Sendable {
         condition.lock()
         defer { condition.unlock() }
         return ended
+    }
+
+    func hasFrame(for id: UInt32, token: UUID) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return !ended && allowed[id] == token && (sent[id] != nil || frames[id] != nil)
     }
 
     var isStaleOrClosed: Bool {
@@ -337,18 +347,24 @@ final class VideoMailbox: @unchecked Sendable {
             if let id = nextID, let entry {
                 // A whole frame every 5 min while the window changes, should the host ever have
                 // missed a region.
-                let regions = partial && Date().timeIntervalSince(full) < 300
-                let parts = FrameEncoder.encode(id, entry.capture, sent: &previous, partial: regions)
+                let periodicFull = partial && Date().timeIntervalSince(full) >= 300
+                let regions = partial && !periodicFull
+                let encoded = FrameEncoder.encode(id, entry.capture, sent: &previous, partial: regions)
                 condition.lock()
                 let stillValid = !ended && allowed[id] == entry.token
                 if stillValid {
                     sent[id] = previous
-                    if parts?.first?.first == UInt8(ascii: "F") { lastFull[id] = Date() }
+                    if encoded?.parts.first?.first == UInt8(ascii: "F") { lastFull[id] = Date() }
                 }
                 condition.unlock()
-                if stillValid, let parts {
-                    if !peer.send(parts) { tlog.warning("video writer exit: frame send failed wid=\(id) errno=\(errno)"); return }
+                if stillValid, let encoded {
+                    if !peer.send(encoded.parts) { tlog.warning("video writer exit: frame send failed wid=\(id) errno=\(errno)"); return }
                     touchSent()
+                    if !periodicFull {
+                        // Treat <=5 32x32 tiles (e.g. blinking text caret) as non-substantial so
+                        // stray tiny repaints never prevent or bounce adaptive idle throttling.
+                        onRealPixels?(encoded.changedPixels >= 6144)
+                    }
                 }
             }
             if peer.isClosedByPeer() { tlog.info("video writer exit: peer closed"); return }

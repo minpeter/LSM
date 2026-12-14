@@ -158,6 +158,7 @@ private:
         bool down = false;
         std::string code{};
         int count = 0;
+        int dx_px = 0, dy_px = 0;
     };
 
     void watch_loop();
@@ -201,6 +202,7 @@ private:
     std::atomic<double> scale_{1.0};
     std::atomic<uint32_t> focus_{0};          // protocol 2: the window macOS sends keys to
     std::atomic<int> protocol_{0};             // of the video connection, 0 while none
+    std::atomic<bool> guest_events_supported_{true};   // INPUT 1 CGEventPost (scroll/btn/move/evkey/evrel)
     std::atomic<uint64_t> asked_{0}, direct_{0};   // input checked by LSMCapture, and here
 
     mutable std::mutex mu_;
@@ -248,5 +250,18 @@ private:
 
     std::thread watch_t_, capture_t_, vnc_t_, input_t_, arrange_t_, profile_t_, clip_t_;
 };
+
+// Converts an SDL float wheel delta into pixel scroll delta for guest CGEventPost smooth scrolling.
+int scroll_delta_px(double delta);
+
+// INPUT 1 wire commands and fallback classification for guest CGEventPost vs QMP HID.
+enum class GuestReplyAction { Done, FallbackQmp, Reject };
+std::string format_guest_scroll(uint32_t wid, int x, int y, int dx_px, int dy_px);
+std::string format_guest_button(uint32_t wid, int x, int y, int button, bool down);
+std::string format_guest_move(uint32_t wid, int x, int y);
+std::string format_guest_key(uint32_t wid, const std::string& qcode, bool down);
+bool should_use_guest_key(const std::string& qcode, bool guest_events_supported, int protocol);
+GuestReplyAction classify_guest_key_reply(const std::string& reply);
+GuestReplyAction classify_guest_pointer_reply(const std::string& reply);
 
 } // namespace lsm::lnx

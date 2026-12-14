@@ -13,8 +13,9 @@ name="LSM Capture Signing"
 tmp_dir=""
 clt_marker=""
 cleanup() {
-    [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
-    [ -n "$clt_marker" ] && rm -f "$clt_marker"
+    [ -n "$tmp_dir" ] && rm -rf "$tmp_dir" || true
+    [ -n "$clt_marker" ] && rm -f "$clt_marker" || true
+    return 0
 }
 trap cleanup EXIT INT TERM
 

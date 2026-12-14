@@ -549,4 +549,55 @@ HostArea host_area() {
     return a;
 }
 
+std::string build_qemu_extra_args(const std::string& in_sock, const std::string& cap_sock,
+                                  const std::string& vsock, bool include_vnc, bool can_vsock) {
+    std::string args;
+    if (include_vnc) args += "-vnc 127.0.0.1:15,display=gfx ";
+    args += "-set drive.disk.detect-zeroes=on -qmp unix:" + in_sock + ",server=on,wait=off"
+            " -qmp unix:" + cap_sock + ",server=on,wait=off";
+    if (can_vsock && !vsock.empty()) args += " -device " + vsock;
+    return args;
+}
+
+bool extra_args_need_update(const std::string& vm_toml, const std::string& cap_sock,
+                            const std::string& vsock, bool include_vnc, bool can_vsock) {
+    const bool has_cap = vm_toml.find(cap_sock) != std::string::npos;
+    const bool has_vsock = !can_vsock || vsock.empty() || vm_toml.find(vsock) != std::string::npos;
+    const bool has_vnc = vm_toml.find("-vnc") != std::string::npos;
+    return !has_cap || !has_vsock || (has_vnc != include_vnc);
+}
+
+bool is_software_vulkan_gpu_list(const std::string& reims_gpus_output) {
+    int total = 0;
+    int software = 0;
+    std::istringstream in(reims_gpus_output);
+    for (std::string line; std::getline(in, line);) {
+        size_t i = 0;
+        while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
+        size_t d = i;
+        while (d < line.size() && std::isdigit(static_cast<unsigned char>(line[d]))) ++d;
+        if (d == i || d + 1 >= line.size() || line[d] != '.' || line[d + 1] != ' ') continue;
+        ++total;
+        std::string lower = line.substr(d + 2);
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (lower.find("llvmpipe") != std::string::npos ||
+            lower.find("lavapipe") != std::string::npos ||
+            lower.find("swiftshader") != std::string::npos ||
+            lower.find("[10005:0000]") != std::string::npos) {
+            ++software;
+        }
+    }
+    return total > 0 && software == total;
+}
+
+std::vector<std::string> llvmpipe_env_updates(const std::string& vm_toml, bool software_vulkan) {
+    if (!software_vulkan) return {};
+    std::vector<std::string> updates;
+    if (vm_toml.find("REIMS_VGPU_WINDOW_REFRESH_RATE = \"30\"") == std::string::npos)
+        updates.push_back("REIMS_VGPU_WINDOW_REFRESH_RATE=30");
+    if (vm_toml.find("LP_NUM_THREADS = \"4\"") == std::string::npos)
+        updates.push_back("LP_NUM_THREADS=4");
+    return updates;
+}
+
 } // namespace lsm::lnx

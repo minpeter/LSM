@@ -96,4 +96,12 @@ HostArea host_area();
 // this much, and a window at the runtime's top edge lands at the host area's top edge.
 constexpr int kMenuBarPt = 30;
 
+// Profile helpers for QEMU extra args and software Vulkan (llvmpipe) tuning.
+std::string build_qemu_extra_args(const std::string& in_sock, const std::string& cap_sock,
+                                  const std::string& vsock, bool include_vnc, bool can_vsock);
+bool extra_args_need_update(const std::string& vm_toml, const std::string& cap_sock,
+                            const std::string& vsock, bool include_vnc, bool can_vsock);
+bool is_software_vulkan_gpu_list(const std::string& reims_gpus_output);
+std::vector<std::string> llvmpipe_env_updates(const std::string& vm_toml, bool software_vulkan);
+
 } // namespace lsm::lnx

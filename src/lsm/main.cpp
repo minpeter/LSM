@@ -90,26 +90,44 @@ std::string current_resolution() {
     return toml.substr(p, toml.find('"', p) - p);
 }
 
-void apply_profile() {
+CaptureMode configured_capture_mode() {
+    return setting("capture-mode") == "independent" ? CaptureMode::Independent : CaptureMode::DesktopCrop;
+}
+
+void apply_profile(CaptureMode mode = configured_capture_mode(), bool update_resolution = true) {
     const std::string d = vm_dir(kVm);
-    if (std::string want = wanted_resolution(host_area()); !want.empty() && want != current_resolution()) {
-        log_line("lsm", "macOS's screen: " + want + " (fits the host monitor)");
-        reims("set", {kVm, "--resolution", want});
+    if (update_resolution) {
+        if (std::string want = wanted_resolution(host_area()); !want.empty() && want != current_resolution()) {
+            log_line("lsm", "macOS's screen: " + want + " (fits the host monitor)");
+            reims("set", {kVm, "--resolution", want});
+        }
     }
     std::string toml = read_file(d + "/vm.toml");
-    if (fs::exists(lsm_root() + "/runtime-ready") && toml.find("REIMS_VGPU_WINDOW = \"0\"") == std::string::npos)
+    const bool runtime_ready = fs::exists(lsm_root() + "/runtime-ready");
+    if (runtime_ready && toml.find("REIMS_VGPU_WINDOW = \"0\"") == std::string::npos)
         reims("set", {kVm, "--env", "REIMS_VGPU_WINDOW=0"});
+    if (toml.find("REIMS_VGPU_WINDOW_REFRESH_RATE = \"30\"") == std::string::npos ||
+        toml.find("LP_NUM_THREADS = \"4\"") == std::string::npos) {
+        std::string gpus_out;
+        const bool software_vulkan = reims("gpus", {}, &gpus_out) == 0 && is_software_vulkan_gpu_list(gpus_out);
+        for (const auto& kv : llvmpipe_env_updates(toml, software_vulkan)) {
+            log_line("lsm", "tuning software Vulkan (llvmpipe): " + kv);
+            reims("set", {kVm, "--env", kv});
+        }
+    }
+    const std::string in = qmp_socket(kVm, "in");
     const std::string cap = qmp_socket(kVm, "cap");
     // vsock carries LSMCapture's frames (see independent_capture.hpp) where the host has it.
     const std::string vsock = "vhost-vsock-pci,guest-cid=" + std::to_string(kVsockCid);
     const bool can_vsock = access("/dev/vhost-vsock", R_OK | W_OK) == 0;
-    if (toml.find(cap) == std::string::npos || (can_vsock && toml.find(vsock) == std::string::npos))
-        reims("set", {kVm, "--extra-args", "-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on -qmp unix:" +
-                    qmp_socket(kVm, "in") + ",server=on,wait=off -qmp unix:" + cap + ",server=on,wait=off" +
-                    (can_vsock ? " -device " + vsock : "")});
+    // Omit QEMU's VNC display in Independent mode once setup is complete: LSMCapture streams
+    // over vsock, so leaving -vnc active only causes unused scanout reads.
+    const bool include_vnc = !runtime_ready || mode != CaptureMode::Independent;
+    if (extra_args_need_update(toml, cap, vsock, include_vnc, can_vsock))
+        reims("set", {kVm, "--extra-args", build_qemu_extra_args(in, cap, vsock, include_vnc, can_vsock)});
 }
 
-bool ensure_running() {
+bool ensure_running(CaptureMode mode = configured_capture_mode()) {
     if (!fs::exists(vm_dir(kVm) + "/vm.toml")) {
         std::cerr << "The macOS runtime isn't set up yet. Run: lsm setup --accept-license\n";
         return false;
@@ -123,7 +141,7 @@ bool ensure_running() {
         }
     }
     if (!vm_running()) {
-        apply_profile();
+        apply_profile(mode, true);
         log_line("lsm", "starting the macOS runtime");
         std::string out;
         bool started = false;
@@ -138,6 +156,9 @@ bool ensure_running() {
         }
         if (!started) { std::cerr << out << "\nThe macOS runtime didn't start.\n"; return false; }
     } else {
+        // Persist profile updates (e.g. llvmpipe env, VNC pruning) for the next start without
+        // restarting an already-running VM.
+        apply_profile(mode, false);
         std::string r;
         QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);   // paused: resume
     }
@@ -242,10 +263,6 @@ int cmd_pause() {
     return 0;
 }
 
-CaptureMode configured_capture_mode() {
-    return setting("capture-mode") == "independent" ? CaptureMode::Independent : CaptureMode::DesktopCrop;
-}
-
 int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_capture_mode(),
             bool explicit_mode = false) {
     std::string reply;
@@ -260,7 +277,7 @@ int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_
         return 0;
     }
     if (!fs::exists(guest_key())) { std::cerr << "No runtime key; run: lsm setup --accept-license\n"; return 1; }
-    if (!ensure_running()) return 1;
+    if (!ensure_running(mode)) return 1;
     SdlPresenter view;
     view.set_inline_modals(setting("inline-modals") != "off");
     if (tiling_enabled()) {

@@ -33,7 +33,9 @@ final class WindowOutput: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
         guard type == .screen, sample.isValid,
               let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                           as? [[SCStreamFrameInfo: Any]])?.first,
-              let status = info[.status] as? Int, status == SCFrameStatus.complete.rawValue,
+              let status = info[.status] as? Int,
+              (status == SCFrameStatus.complete.rawValue ||
+               (frameCounter.withLock { $0 == 0 } && status == SCFrameStatus.started.rawValue)),
               let pixels = sample.imageBuffer,
               CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_32BGRA else { return }
         let w = CVPixelBufferGetWidth(pixels), h = CVPixelBufferGetHeight(pixels)
@@ -52,7 +54,9 @@ final class WindowOutput: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
         defer { CVPixelBufferUnlockBaseAddress(pixels, []) }
         guard let base = CVPixelBufferGetBaseAddress(pixels) else { return nil }
         let stride = CVPixelBufferGetBytesPerRow(pixels)
-        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        // Always target 8-bpc sRGB: macOS Tahoe SCScreenshotManager returns extended color spaces
+        // (e.g. kCGColorSpaceExtendedSRGB) for which 8-bpc CGBitmapContextCreate returns nil.
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
         guard let ctx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8,
                                   bytesPerRow: stride, space: colorSpace, bitmapInfo: bitmapInfo) else { return nil }
@@ -79,7 +83,7 @@ enum FrameEncoder {
     static let tile = 32
 
     // nil for a capture equal to what the host has: nothing to send.
-    static func encode(_ id: CGWindowID, _ capture: Capture, sent: inout Data?, partial: Bool) -> [Data]? {
+    static func encode(_ id: CGWindowID, _ capture: Capture, sent: inout Data?, partial: Bool) -> (parts: [Data], changedPixels: Int)? {
         let buffer = capture.buffer
         guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
@@ -132,7 +136,7 @@ enum FrameEncoder {
                         out.append(bytes)
                     }
                     sent = previous
-                    return out
+                    return (out, area)
                 }
             }
         }
@@ -145,7 +149,7 @@ enum FrameEncoder {
         }
         sent = frame
         let (codec, bytes) = compress(frame)
-        return [Data("F \(id) \(w) \(h) \(codec) \(bytes.count)\n".utf8), bytes]
+        return ([Data("F \(id) \(w) \(h) \(codec) \(bytes.count)\n".utf8), bytes], w * h)
     }
 
     // Tiles of `tile` x `tile` pixels that differ, joined along each band of tiles and then

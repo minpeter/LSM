@@ -2,6 +2,7 @@
 #include "qmp.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <set>
@@ -22,6 +23,47 @@ std::string button_event(const std::string& button, bool down) {
            ",\"button\":\"" + button + "\"}}";
 }
 constexpr const char* kButtons[] = {"left", "right", "middle"};
+}
+
+int scroll_delta_px(double delta) {
+    if (delta == 0.0 || !std::isfinite(delta)) return 0;
+    const double scaled = std::clamp(delta * 36.0, -1200.0, 1200.0);
+    const int rounded = static_cast<int>(std::lround(scaled));
+    if (rounded != 0) return rounded;
+    return delta > 0.0 ? 1 : -1;
+}
+
+std::string format_guest_scroll(uint32_t wid, int x, int y, int dx_px, int dy_px) {
+    return "scroll " + std::to_string(wid) + " " + std::to_string(x) + " " + std::to_string(y) +
+           " " + std::to_string(dx_px) + " " + std::to_string(dy_px);
+}
+
+std::string format_guest_button(uint32_t wid, int x, int y, int button, bool down) {
+    return "btn " + std::to_string(wid) + " " + std::to_string(x) + " " + std::to_string(y) +
+           " " + std::to_string(button) + " " + (down ? "1" : "0");
+}
+
+std::string format_guest_move(uint32_t wid, int x, int y) {
+    return "move " + std::to_string(wid) + " " + std::to_string(x) + " " + std::to_string(y);
+}
+
+std::string format_guest_key(uint32_t wid, const std::string& qcode, bool down) {
+    return "evkey " + std::to_string(wid) + " " + qcode + " " + (down ? "1" : "0");
+}
+
+bool should_use_guest_key(const std::string& qcode, bool guest_events_supported, int protocol) {
+    // Skip caps_lock so native QMP USB HID handles the 120 ms Caps Lock 한/영 toggle.
+    return guest_events_supported && protocol >= 2 && !qcode.empty() && qcode != "caps_lock";
+}
+
+GuestReplyAction classify_guest_key_reply(const std::string& reply) {
+    if (reply == "OK") return GuestReplyAction::Done;
+    if (reply == "SEC" || reply.empty()) return GuestReplyAction::FallbackQmp;
+    return GuestReplyAction::Reject;
+}
+
+GuestReplyAction classify_guest_pointer_reply(const std::string& reply) {
+    return reply == "OK" ? GuestReplyAction::Done : GuestReplyAction::FallbackQmp;
 }
 
 std::string Streamer::capture_error() const {
@@ -51,6 +93,7 @@ void Streamer::independent_watch() {
         bool rejected = false;
         if (video.connect(ssh_port_, true, version, running_, line) && line == "H 1") {
             protocol_.store(version);
+            guest_events_supported_.store(version >= 2 && env("GUEST_EVENTS") != "0");
             watching_.store(true);
             capture_status(std::string(version >= 2 ? "independent window capture connected" :
                                                       "independent window capture connected (older LSMCapture: run lsm capture-setup)") +
@@ -244,10 +287,21 @@ void Streamer::target_input(Input input) {
         std::lock_guard lock(in_mu_);
         if (input.kind == Input::Resize)
             std::erase_if(target_q_, [&](const Input& queued) { return queued.kind == Input::Resize && queued.wid == input.wid; });
-        if (input.kind == Input::Move && !target_q_.empty() && target_q_.back().kind == Input::Move)
+        if (input.kind == Input::Move && !target_q_.empty() && target_q_.back().kind == Input::Move) {
             target_q_.back() = std::move(input);
-        else
+        } else if (input.kind == Input::Wheel && !target_q_.empty() &&
+                   target_q_.back().kind == Input::Wheel &&
+                   target_q_.back().wid == input.wid &&
+                   target_q_.back().code == input.code) {
+            auto& back = target_q_.back();
+            back.x = input.x;
+            back.y = input.y;
+            back.dx_px = std::clamp(back.dx_px + input.dx_px, -1200, 1200);
+            back.dy_px = std::clamp(back.dy_px + input.dy_px, -1200, 1200);
+            back.count = std::min(30, back.count + input.count);
+        } else {
             target_q_.push_back(std::move(input));
+        }
     }
     in_cv_.notify_one();
 }
@@ -259,18 +313,69 @@ void Streamer::independent_input() {
     std::map<std::string, int64_t> key_down_ms;
     std::set<int> buttons;
     std::map<int, int64_t> button_down_ms;
+    std::set<std::string> guest_keys;
+    std::set<int> guest_buttons;
     int64_t last_focus_ms = 0;
     uint32_t last_focus_wid = 0;
+    int64_t last_guest_req_ms = 0;
 
     auto min_key_hold = [](const std::string& code) -> int64_t {
         // macOS polls virtual usb-kbd at 125 Hz (8 ms) and also ignores Caps Lock taps shorter
         // than ~100 ms as accidental presses (including Caps Lock used for Korean 한/영 toggle).
         return code == "caps_lock" ? 120 : 18;
     };
+    auto drop_relay = [&] {
+        relay.reset();
+        guest_keys.clear();
+        guest_buttons.clear();
+    };
+    auto ensure_relay = [&]() -> bool {
+        if (!watching()) { drop_relay(); return false; }
+        if (relay) return true;
+        relay = std::make_unique<CaptureConnection>();
+        std::string reply;
+        if (!relay->connect(ssh_port_, false, 1, running_, reply) || reply != "H 1") {
+            drop_relay();
+            return false;
+        }
+        if (protocol_.load() >= 2 && env("GUEST_EVENTS") != "0") {
+            std::string probe;
+            if (!relay->send("evrel") || !relay->line(probe, running_, 750, 128)) {
+                drop_relay();
+                return false;
+            }
+            const int64_t now = now_ms();
+            last_guest_req_ms = now;
+            last_input_ms_.store(now);
+            guest_events_supported_.store(probe == "OK");
+        } else {
+            guest_events_supported_.store(false);
+        }
+        return true;
+    };
+    auto request = [&](const std::string& command, bool count = true) {
+        if (count) ++asked_;
+        if (!ensure_relay()) return std::string();
+        std::string reply;
+        if (!relay->send(command) || !relay->line(reply, running_, 750, 128)) {
+            drop_relay();
+            return std::string();
+        }
+        const int64_t now = now_ms();
+        last_guest_req_ms = now;
+        last_input_ms_.store(now);
+        return reply;
+    };
+    auto maybe_wake = [&] {
+        if (watching() && now_ms() - last_guest_req_ms >= 2000)
+            request("wake 0", false);
+    };
     auto send = [&](const std::string& events) {
         std::string reply;
-        return qmp.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + events + "]}}", reply, 1000)
-               && reply.find("\"return\"") != std::string::npos;
+        const bool ok = qmp.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + events + "]}}", reply, 1000)
+                        && reply.find("\"return\"") != std::string::npos;
+        if (ok) maybe_wake();
+        return ok;
     };
     auto tap_key = [&](const std::string& code, int64_t hold_ms) {
         if (!send(key_event(code, true))) return false;
@@ -288,6 +393,10 @@ void Streamer::independent_input() {
             if (!send(cmd)) break;
     };
     auto release = [&] {
+        if (guest_events_supported_.load() && watching())
+            request("evrel", false);
+        guest_keys.clear();
+        guest_buttons.clear();
         int64_t wait = 0;
         const int64_t now = now_ms();
         for (const auto& code : keys) {
@@ -310,23 +419,6 @@ void Streamer::independent_input() {
             button_down_ms.clear();
         }
     };
-    auto request = [&](const std::string& command, bool count = true) {
-        if (count) ++asked_;
-        std::string reply;
-        if (!watching()) { relay.reset(); return reply; }
-        if (!relay) {
-            relay = std::make_unique<CaptureConnection>();
-            if (!relay->connect(ssh_port_, false, 1, running_, reply) || reply != "H 1") {
-                relay.reset();
-                return std::string();
-            }
-        }
-        if (!relay->send(command) || !relay->line(reply, running_, 750, 128)) {
-            relay.reset();
-            return std::string();
-        }
-        return reply;
-    };
 
     while (running()) {
         Input event{Input::Release};
@@ -335,7 +427,7 @@ void Streamer::independent_input() {
             in_cv_.wait_for(lock, std::chrono::milliseconds(200), [&] { return !target_q_.empty() || !running(); });
             if (!running()) break;
             if (target_q_.empty()) {
-                if (!watching()) { lock.unlock(); relay.reset(); release(); }
+                if (!watching()) { lock.unlock(); drop_relay(); release(); }
                 continue;
             }
             event = std::move(target_q_.front());
@@ -373,6 +465,23 @@ void Streamer::independent_input() {
         }
         if (event.kind == Input::Key) {
             if (event.down) {
+                if (!relay && watching() && protocol_.load() >= 2) ensure_relay();
+                if (should_use_guest_key(event.code, guest_events_supported_.load(), protocol_.load())) {
+                    std::string reply = request(format_guest_key(event.wid, event.code, true));
+                    if (reply == "NO" && event.wid == last_focus_wid && now_ms() - last_focus_ms < 500) {
+                        for (int i = 0; i < 4 && reply == "NO" && watching(); ++i) {
+                            sleep_ms(20);
+                            reply = request(format_guest_key(event.wid, event.code, true));
+                        }
+                    }
+                    const auto action = classify_guest_key_reply(reply);
+                    if (action == GuestReplyAction::Done) {
+                        guest_keys.insert(event.code);
+                        continue;
+                    }
+                    if (action == GuestReplyAction::Reject) continue;
+                    // FallbackQmp ("SEC" / disconnect): fall through to QMP HID.
+                }
                 bool allowed = keyboard_target(event.wid);
                 if (allowed) {
                     ++direct_;
@@ -389,19 +498,61 @@ void Streamer::independent_input() {
                     keys.insert(event.code);
                     key_down_ms[event.code] = now_ms();
                 }
-            } else if (keys.contains(event.code)) {
-                const int64_t min_hold = min_key_hold(event.code);
-                if (auto kt = key_down_ms.find(event.code); kt != key_down_ms.end()) {
-                    const int64_t held = now_ms() - kt->second;
-                    if (held < min_hold) sleep_ms(min_hold - held);
-                    key_down_ms.erase(kt);
+            } else {
+                if (guest_keys.contains(event.code)) {
+                    request(format_guest_key(event.wid, event.code, false));
+                    guest_keys.erase(event.code);
+                    if (!keys.contains(event.code)) continue;
                 }
-                if (send(key_event(event.code, false))) keys.erase(event.code);
+                if (keys.contains(event.code)) {
+                    const int64_t min_hold = min_key_hold(event.code);
+                    if (auto kt = key_down_ms.find(event.code); kt != key_down_ms.end()) {
+                        const int64_t held = now_ms() - kt->second;
+                        if (held < min_hold) sleep_ms(min_hold - held);
+                        key_down_ms.erase(kt);
+                    }
+                    if (send(key_event(event.code, false))) keys.erase(event.code);
+                }
             }
             continue;
         }
         if (event.button < 0 || event.button > 2) continue;
-        if (event.kind == Input::Button && !event.down && !buttons.contains(event.button)) continue;
+        if (event.kind == Input::Button && !event.down &&
+            !buttons.contains(event.button) && !guest_buttons.contains(event.button)) continue;
+
+        if (!relay && watching() && protocol_.load() >= 2) ensure_relay();
+
+        if (event.kind == Input::Button) {
+            if (!event.down && guest_buttons.contains(event.button)) {
+                std::string reply = request(format_guest_button(event.wid, event.x, event.y, event.button, false));
+                if (reply != "OK") {
+                    Win window;
+                    if (lookup(event.wid, window) && window.w > 0 && window.h > 0) {
+                        const int cx = std::clamp(event.x, 0, window.w - 1);
+                        const int cy = std::clamp(event.y, 0, window.h - 1);
+                        reply = request(format_guest_button(event.wid, cx, cy, event.button, false));
+                    }
+                    if (reply != "OK") request("evrel", false);
+                }
+                guest_buttons.erase(event.button);
+                if (!buttons.contains(event.button)) continue;
+            } else if (event.down && guest_events_supported_.load() && protocol_.load() >= 2) {
+                const std::string reply = request(format_guest_button(event.wid, event.x, event.y, event.button, true));
+                if (classify_guest_pointer_reply(reply) == GuestReplyAction::Done) {
+                    guest_buttons.insert(event.button);
+                    continue;
+                }
+            }
+        } else if (event.kind == Input::Wheel && guest_events_supported_.load() && protocol_.load() >= 2) {
+            const std::string reply = request(format_guest_scroll(event.wid, event.x, event.y, event.dx_px, event.dy_px));
+            if (classify_guest_pointer_reply(reply) == GuestReplyAction::Done) continue;
+        } else if (event.kind == Input::Move && guest_events_supported_.load() && protocol_.load() >= 2) {
+            const bool active = keyboard_target(event.wid) || !guest_buttons.empty() ||
+                                !buttons.empty() || (now_ms() - last_focus_ms < 500);
+            if (!active) continue;
+            const std::string reply = request(format_guest_move(event.wid, event.x, event.y));
+            if (classify_guest_pointer_reply(reply) == GuestReplyAction::Done) continue;
+        }
 
         int gx = 0, gy = 0;
         // Moves and wheel turns: no question to the guest when the answer is known here. One the

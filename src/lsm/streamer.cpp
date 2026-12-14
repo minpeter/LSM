@@ -436,7 +436,8 @@ std::string Streamer::debug_json() const {
       << ",\"capture\":" << json_string(mode_ == CaptureMode::Independent ? "independent" : "desktop-crop")
       << ",\"capture_status\":" << json_string(capture_status_)
       << ",\"vnc\":" << (vnc_live_.load() ? "true" : "false") << ",\"protocol\":" << protocol_.load()
-      << ",\"focus\":" << focus_.load() << ",\"input_asked\":" << asked_.load() << ",\"input_direct\":" << direct_.load()
+      << ",\"focus\":" << focus_.load() << ",\"guest_events\":" << (guest_events_supported_.load() ? "true" : "false")
+      << ",\"input_asked\":" << asked_.load() << ",\"input_direct\":" << direct_.load()
       << ",\"windows\":[";
     bool first = true;
     for (auto& [wid, g] : wins_) {
@@ -1415,15 +1416,18 @@ void Streamer::mouse_button(uint32_t wid, double lx, double ly, int button, bool
 
 void Streamer::scroll(uint32_t wid, double lx, double ly, double dy, double dx) {
     if (mode_ == CaptureMode::Independent) {
+        const int dx_px = scroll_delta_px(dx);
+        const int dy_px = scroll_delta_px(dy);
+        if (dx_px == 0 && dy_px == 0) return;
         bool vertical = std::abs(dy) >= std::abs(dx);
         double movement = vertical ? dy : dx;
-        if (movement != 0) {
-            Input input{Input::Wheel, wid, static_cast<int>(lx), static_cast<int>(ly)};
-            input.code = vertical ? (movement > 0 ? "wheel-up" : "wheel-down")
-                                  : (movement > 0 ? "wheel-right" : "wheel-left");
-            input.count = static_cast<int>(std::clamp(std::abs(movement) * 3 + 0.5, 1., 30.));
-            target_input(std::move(input));
-        }
+        Input input{Input::Wheel, wid, static_cast<int>(lx), static_cast<int>(ly)};
+        input.code = vertical ? (movement > 0 ? "wheel-up" : "wheel-down")
+                              : (movement > 0 ? "wheel-right" : "wheel-left");
+        input.count = static_cast<int>(std::clamp(std::abs(movement) * 3 + 0.5, 1., 30.));
+        input.dx_px = dx_px;
+        input.dy_px = dy_px;
+        target_input(std::move(input));
         return;
     }
     if (arranging_.load()) return;
