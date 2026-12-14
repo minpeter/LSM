@@ -242,6 +242,7 @@ void Streamer::independent_input() {
     std::set<std::string> keys;
     std::map<std::string, int64_t> key_down_ms;
     std::set<int> buttons;
+    std::map<int, int64_t> button_down_ms;
 
     auto send = [&](const std::string& events) {
         std::string reply;
@@ -361,10 +362,17 @@ void Streamer::independent_input() {
         auto events = verified ? absolute_events(gx, gy) : std::string();
         if (event.kind == Input::Button) {
             if (event.down && events.empty()) continue;
+            if (!event.down) {
+                if (auto bt = button_down_ms.find(event.button); bt != button_down_ms.end()) {
+                    const int64_t held = now_ms() - bt->second;
+                    if (held < 18) sleep_ms(18 - held);
+                    button_down_ms.erase(bt);
+                }
+            }
             if (!events.empty()) events += ',';
             events += button_event(kButtons[event.button], event.down);
             if (send(events)) {
-                if (event.down) buttons.insert(event.button);
+                if (event.down) { buttons.insert(event.button); button_down_ms[event.button] = now_ms(); }
                 else buttons.erase(event.button);
             }
         } else if (!events.empty()) {

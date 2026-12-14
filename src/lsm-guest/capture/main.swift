@@ -156,10 +156,11 @@ final class CaptureService {
             }
             // After a change, look again soon: a window can be reported before WindowServer lists
             // it on screen. Otherwise sleep until something changes.
-            if previous != lastPacket { burst = Date(timeIntervalSinceNow: 0.4) }
+            if previous != lastPacket { burst = Date(timeIntervalSinceNow: 1.5) }
             lastPacket = previous
-            let waitMs = burst > Date() ? 40 : 5000
-            if await waker.wait(waitMs) { burst = Date(timeIntervalSinceNow: 0.4) }
+            let menuOpen = active.keys.contains { scene.nodes[$0]?.kind == .menu }
+            let waitMs = burst > Date() ? 40 : (menuOpen ? 80 : 1500)
+            if await waker.wait(waitMs) { burst = Date(timeIntervalSinceNow: 1.5) }
         }
         waker.stop()
         box.finish()

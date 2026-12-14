@@ -288,11 +288,13 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
     auto it = wins_.find(g.wid);
     auto par = g.parent ? wins_.find(g.parent) : wins_.end();
     const bool ready = par != wins_.end() && par->second.shown;
-    const uint32_t inline_root = ready && show_inline(g, par->second.g, inline_modals_)
+    const GuestWindow* root_g = ready
+        ? &(par->second.inline_root ? wins_.at(par->second.inline_root).g : par->second.g) : nullptr;
+    const uint32_t inline_root = ready && show_inline(g, par->second.g, inline_modals_, root_g)
         ? (par->second.inline_root ? par->second.inline_root : g.parent) : 0;
-    const bool want_popup = g.independent
+    const bool want_popup = !inline_root && (g.independent
         ? g.kind == WindowKind::Menu || g.kind == WindowKind::Suggestion || g.kind == WindowKind::Tooltip
-        : !g.is_toplevel() && ready && !par->second.popup;
+        : !g.is_toplevel() && ready && !par->second.popup);
     if (g.independent && (g.parent || want_popup) && !ready) {
         Op next;
         next.g = g;
@@ -321,7 +323,10 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
         hw.scale = scale;
         if ((!g.independent && !hw.tiled) || (g.independent && !g.normal() && (hw.g.w != g.w || hw.g.h != g.h))) resize(hw, w, h);
         if (hw.popup) {
-            const auto [x, y] = popup_position(par->second, g, scale);
+            auto anc = par;
+            while (anc->second.popup && anc->second.parent && wins_.contains(anc->second.parent))
+                anc = wins_.find(anc->second.parent);
+            const auto [x, y] = popup_position(anc->second, g, scale);
             if (hw.popup_x != x || hw.popup_y != y) SDL_SetWindowPosition(hw.win, x, y);
             hw.popup_x = x;
             hw.popup_y = y;
@@ -348,13 +353,18 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
         title = std::string(hw.tiled ? "lsm-tile-" : "lsm-float-") + std::to_string(g.wid) + "-" + std::to_string(getpid());
     }
     if (want_popup) {
-        std::tie(hw.popup_x, hw.popup_y) = popup_position(par->second, g, scale);
+        auto anc = par;
+        while (anc->second.popup && anc->second.parent && wins_.contains(anc->second.parent))
+            anc = wins_.find(anc->second.parent);
+        std::tie(hw.popup_x, hw.popup_y) = popup_position(anc->second, g, scale);
         auto flags = SDL_WINDOW_TRANSPARENT | SDL_WINDOW_HIDDEN;
         if (g.independent) flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
-        if (g.kind == WindowKind::Tooltip) flags |= SDL_WINDOW_TOOLTIP;
+        // Wayland compositors (Hyprland) reject a second grabbing POPUP_MENU created on hover
+        // without a new click serial; use non-grabbing xdg_popup (SDL_WINDOW_TOOLTIP) for nested submenus.
+        if (g.kind == WindowKind::Tooltip || par->second.popup) flags |= SDL_WINDOW_TOOLTIP;
         else flags |= SDL_WINDOW_POPUP_MENU;
         if (g.kind == WindowKind::Suggestion) flags |= SDL_WINDOW_NOT_FOCUSABLE;
-        SDL_Window* anchor = par->second.inline_root ? wins_.at(par->second.inline_root).win : par->second.win;
+        SDL_Window* anchor = anc->second.inline_root ? wins_.at(anc->second.inline_root).win : anc->second.win;
         hw.win = SDL_CreatePopupWindow(anchor, hw.popup_x, hw.popup_y, w, h, flags);
     } else {
         auto flags = SDL_WINDOW_BORDERLESS | SDL_WINDOW_TRANSPARENT | SDL_WINDOW_HIDDEN;
@@ -868,13 +878,38 @@ uint32_t SdlPresenter::modal_target(uint32_t wid) const {
 bool SdlPresenter::pointer_target(uint32_t& wid, double& x, double& y) const {
     const bool inside = logical_point(wid, x, y);
     const auto target = modal_target(wid);
-    if (target == wid) return inside;
-    wid = target;
-    const auto& layer = wins_.at(wid);
-    if (inside && layer.tex && layer.frame_w == layer.g.w && layer.frame_h == layer.g.h &&
-        inline_rect(layer).to_local(layer.g, x, y)) return true;
-    x = y = -1;
-    return false;
+    if (target != wid) {
+        wid = target;
+        const auto& layer = wins_.at(wid);
+        if (inside && layer.tex && layer.frame_w == layer.g.w && layer.frame_h == layer.g.h &&
+            inline_rect(layer).to_local(layer.g, x, y)) return true;
+        x = y = -1;
+        return false;
+    }
+    if (!inside) return false;
+    // Hit-test inline menus / nested submenus front-to-back so hover and clicks land
+    // on the topmost menu layer while clicks outside pass straight through to the parent.
+    uint32_t hit_id = 0;
+    int hit_z = -1;
+    double hit_x = x, hit_y = y;
+    for (const auto& [id, layer] : wins_) {
+        if (layer.inline_root != wid || !layer.tex || layer.g.z < hit_z ||
+            layer.g.kind == WindowKind::Tooltip || layer.g.kind == WindowKind::Overlay ||
+            layer.frame_w != layer.g.w || layer.frame_h != layer.g.h) continue;
+        double lx = x, ly = y;
+        if (inline_rect(layer).to_local(layer.g, lx, ly)) {
+            hit_id = id;
+            hit_z = layer.g.z;
+            hit_x = lx;
+            hit_y = ly;
+        }
+    }
+    if (hit_id) {
+        wid = hit_id;
+        x = hit_x;
+        y = hit_y;
+    }
+    return true;
 }
 
 void SdlPresenter::flush_resizes() {

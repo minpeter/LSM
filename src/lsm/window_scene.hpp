@@ -7,10 +7,22 @@
 
 namespace lsm::lnx {
 
-inline bool show_inline(const GuestWindow& child, const GuestWindow& parent, bool inline_modals) {
-    return child.independent && child.parent == parent.wid && child.pid == parent.pid &&
-           (child.kind == WindowKind::Overlay ||
-            (inline_modals && child.kind == WindowKind::Dialog && child.modal));
+inline bool contains_window(const GuestWindow& parent, const GuestWindow& child) {
+    return child.x >= parent.x && child.y >= parent.y &&
+           child.x + child.w <= parent.x + parent.w &&
+           child.y + child.h <= parent.y + parent.h;
+}
+
+inline bool show_inline(const GuestWindow& child, const GuestWindow& parent, bool inline_modals,
+                        const GuestWindow* root = nullptr) {
+    if (!child.independent || child.parent != parent.wid || child.pid != parent.pid) return false;
+    if (child.kind == WindowKind::Overlay) return true;
+    if (inline_modals && child.kind == WindowKind::Dialog && child.modal) return true;
+    if (child.kind == WindowKind::Menu) {
+        const GuestWindow& box = root ? *root : parent;
+        return contains_window(box, child);
+    }
+    return false;
 }
 
 struct InlineRect {
@@ -31,12 +43,6 @@ inline InlineRect inline_bounds(const GuestWindow& root, const GuestWindow& pare
     const double w = child.w * sx * fit, h = child.h * sy * fit;
     return {std::clamp(anchor.x + (child.x - parent.x) * sx, 0.0, std::max(0.0, root.w - w)),
             std::clamp(anchor.y + (child.y - parent.y) * sy, 0.0, std::max(0.0, root.h - h)), w, h};
-}
-
-inline bool contains_window(const GuestWindow& parent, const GuestWindow& child) {
-    return child.x >= parent.x && child.y >= parent.y &&
-           child.x + child.w <= parent.x + parent.w &&
-           child.y + child.h <= parent.y + parent.h;
 }
 
 inline bool safari_address_popup(const GuestWindow& child, const GuestWindow& parent) {

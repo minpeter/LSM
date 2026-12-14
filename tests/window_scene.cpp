@@ -102,4 +102,19 @@ int main() {
     attach_popup(aside_win2, aside);
     check(aside_win2.normal() && aside_win2.presented() && !aside_win2.embedded,
           "A real second Aside browser window stays independent");
+
+    // Chromium/Aside in-bounds menu and nested submenu composite inline inside the root window.
+    const GuestWindow aside_ind{.wid=67, .pid=1919, .z=0, .x=0, .y=31, .w=945, .h=1034, .independent=true};
+    const GuestWindow profiles_menu{.wid=1232, .pid=1919, .z=1, .x=6, .y=557, .w=240, .h=469,
+                                    .parent=67, .kind=WindowKind::Menu, .independent=true};
+    const GuestWindow bookmarks_sub{.wid=1233, .pid=1919, .z=2, .x=248, .y=726, .w=300, .h=72,
+                                    .parent=1232, .kind=WindowKind::Menu, .independent=true};
+    const GuestWindow overflow_menu{.wid=1234, .pid=1919, .z=3, .x=850, .y=557, .w=240, .h=469,
+                                    .parent=67, .kind=WindowKind::Menu, .independent=true};
+    check(show_inline(profiles_menu, aside_ind, true, &aside_ind),
+          "In-bounds Aside profile menu composites inline inside its parent window");
+    check(show_inline(bookmarks_sub, profiles_menu, true, &aside_ind),
+          "In-bounds nested Bookmarks submenu composites inline inside the root window");
+    check(!show_inline(overflow_menu, aside_ind, true, &aside_ind),
+          "A menu extending past the parent window falls back to a Wayland popup");
 }
