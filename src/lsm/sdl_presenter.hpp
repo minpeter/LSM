@@ -53,6 +53,9 @@ private:
         double density = 1;          // texture pixels per point
         uint8_t chrome_bg[3] = {236, 236, 236};   // title bar colour next to the traffic lights
         int requested_w = 0, requested_h = 0;
+        int correct_w = 0, correct_h = 0;
+        int correct_tries = 0;
+        int64_t correct_ms = 0;
         int frame_w = 0, frame_h = 0;  // guest points represented by the last frame
         int tw = 0, th = 0;          // texture size
         GuestWindow g;
@@ -202,5 +205,7 @@ void blit_bgra_rects(uint8_t* dst, int dst_w, int dst_h, const uint8_t* src, int
 SDL_SystemCursor cursor_shape_to_sdl(const std::string& shape);
 PixelRect compute_opaque_rect(bool is_normal, int win_w, int win_h, int pw, int ph,
                               const SDL_FRect& dst, const uint8_t* bgra_mem);
+bool guest_size_diverged(int win_w, int win_h, int guest_w, int guest_h, bool is_fullscreen);
+double infer_frame_density(int frame_w, int frame_h, int guest_w, int guest_h, double current_density);
 
 } // namespace lsm::lnx

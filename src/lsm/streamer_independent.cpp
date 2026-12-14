@@ -69,6 +69,12 @@ bool should_idle_pause(int idle_pause_secs, bool vm_paused, bool watching, bool 
     return now_ms - last_visible_ms >= int64_t(idle_pause_secs) * 1000;
 }
 
+bool resize_rejected_by_app(int req_w, int req_h, int actual_w, int actual_h, int screen_w, int screen_h) {
+    const int cap_w = screen_w > 0 ? std::min(req_w, screen_w) : req_w;
+    const int cap_h = screen_h > kMenuBarPt ? std::min(req_h, screen_h - kMenuBarPt) : req_h;
+    return std::abs(actual_w - cap_w) > 16 || std::abs(actual_h - cap_h) > 16;
+}
+
 bool should_use_guest_key(const std::string& qcode, bool guest_events_supported, int protocol) {
     // Skip caps_lock so native QMP USB HID handles the 120 ms Caps Lock 한/영 toggle.
     return guest_events_supported && protocol >= 2 && !qcode.empty() && qcode != "caps_lock";
@@ -521,8 +527,14 @@ void Streamer::independent_input() {
             const std::string reply = request("resize " + id + " " + std::to_string(event.x) + " " + std::to_string(event.y));
             if (reply == "NO") {
                 Win window;
+                int sw = 0, sh = 0;
+                {
+                    std::lock_guard lock(mu_);
+                    sw = screen_w_;
+                    sh = screen_h_;
+                }
                 if (lookup(event.wid, window) && window.normal() &&
-                    (std::abs(window.w - event.x) > 16 || std::abs(window.h - event.y) > 16)) {
+                    resize_rejected_by_app(event.x, event.y, window.w, window.h, sw, sh)) {
                     out_.arranged(event.wid, false);
                 }
             }

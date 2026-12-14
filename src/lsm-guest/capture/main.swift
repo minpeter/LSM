@@ -162,6 +162,7 @@ final class CaptureService {
     private var clipCount = 0
     private var lastActivity = Date()
     private var lastThrottleDown = Date.distantPast
+    private var resizePendingUntil = Date.distantPast
     private var idlePixelTimes: [Date] = []
     private var isIdleThrottled = false
     // Protocol 2 (Linux asks with "VIDEO 2"): regions instead of whole frames, 60 frames a
@@ -321,10 +322,25 @@ final class CaptureService {
             noteUserActivity(sceneWake: true)
             return scene.dismiss(id) ? "OK" : "NO"
         case "resize":
-            noteUserActivity(sceneWake: true)
             guard parts.count == 4, let width = Int(parts[2]), let height = Int(parts[3]),
                   (1...32768).contains(width), (1...32768).contains(height) else { return "NO" }
-            return scene.resize(id, to: CGSize(width: width, height: height)) ? "OK" : "NO"
+            let ok = scene.resize(id, to: CGSize(width: width, height: height))
+            if ok {
+                // Defer FPS-only SCStream updateConfiguration briefly so we don't stall ~2s
+                // reconfiguring the OLD window dimensions while Chromium applies AXSize async,
+                // then wake promptly at +100ms/+250ms to emit the new geometry in ~150-300ms.
+                resizePendingUntil = Date(timeIntervalSinceNow: 0.40)
+                noteUserActivity(sceneWake: true)
+                for delayMs in [100, 250] {
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(delayMs))
+                        self?.waker.kick(scene: true)
+                    }
+                }
+            } else {
+                noteUserActivity(sceneWake: true)
+            }
+            return ok ? "OK" : "NO"
         case "point":
             noteUserActivity(sceneWake: true)
             guard parts.count == 4, let x = Int(parts[2]), let y = Int(parts[3]),
@@ -519,7 +535,8 @@ final class CaptureService {
             // deliver no frames at all while an edge is dragged.
             let wantFps = targetFps(for: id, currentFps: value.fps, idle: idleThrottled)
             let sizeChanged = size != value.dimensions || currentScale != value.pointPixelScale
-            if sizeChanged || wantFps != value.fps {
+            let allowFpsOnlyUpdate = Date() >= resizePendingUntil
+            if sizeChanged || (wantFps != value.fps && allowFpsOnlyUpdate) {
                 if idleThrottled && wantFps < value.fps {
                     throttledDown = true
                 }
@@ -713,6 +730,7 @@ final class CaptureService {
 
     // Fast FPS-only reconfiguration on idle->active wake without running SCShareableContent XPC.
     private func reconcileFpsOnly() async {
+        guard Date() >= resizePendingUntil else { return }
         let menuOpen = scene.nodes.values.contains { $0.kind == .menu }
         let idleThrottled = !menuOpen && Date().timeIntervalSince(lastActivity) >= 3.0
         var updating: [(CGWindowID, UUID, StreamBox, ConfigBox)] = []

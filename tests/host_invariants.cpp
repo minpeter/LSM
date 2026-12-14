@@ -470,6 +470,28 @@ int main() {
         check(r4.w == 0 && r4.h == 0, "popup/menu windows return empty opaque rect");
     }
 
+    // 17. Fullscreen & async resize race invariants (#85).
+    check(!resize_rejected_by_app(1920, 1080, 1920, 1053, 1920, 1084),
+          "fullscreen height clamped by macOS menu bar (1053 vs 1080) must NOT float window");
+    check(resize_rejected_by_app(945, 1034, 240, 360, 1920, 1084),
+          "fixed-size app (Calculator 240x360 in 945x1034 tile) still registers as rejected");
+    check(!guest_size_diverged(1920, 1080, 1920, 1053, true),
+          "fullscreen 1920x1053 inside 1920x1080 is converged (menu bar clamped)");
+    check(guest_size_diverged(945, 1034, 1920, 1053, false),
+          "stale 1920x1053 guest inside 945x1034 restored tile triggers corrective resize");
+    check(guest_size_diverged(945, 1034, 1900, 1034, false),
+          "stale 1900x1034 guest inside 945x1034 tile triggers corrective resize");
+
+    // 18. Frame HiDPI density inference (#90): half-screen 945x1034 -> fullscreen 1900x1034 must NOT flip to 2x!
+    check(infer_frame_density(1900, 1034, 945, 1034, 1.0) == 1.0,
+          "1900x1034 frame against stale 945x1034 guest must keep density 1.0 (not 2.0)");
+    check(infer_frame_density(1920, 1053, 945, 1034, 1.0) == 1.0,
+          "1920x1053 fullscreen frame against stale 945x1034 guest must keep density 1.0");
+    check(infer_frame_density(1890, 2068, 945, 1034, 1.0) == 2.0,
+          "true 2x Retina frame (1890x2068 for 945x1034) infers density 2.0");
+    check(infer_frame_density(945, 1034, 945, 1034, 2.0) == 1.0,
+          "true 1x frame (945x1034 for 945x1034) infers density 1.0");
+
     std::cout << "host_invariants: all checks passed\n";
     return 0;
 }

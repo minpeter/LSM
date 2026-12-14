@@ -281,5 +281,6 @@ GuestReplyAction classify_guest_pointer_reply(const std::string& reply);
 bool parse_clipboard_image_header(const std::string& line, size_t& size_out);
 bool should_idle_pause(int idle_pause_secs, bool vm_paused, bool watching, bool opening_apps,
                        size_t visible_windows, int64_t now_ms, int64_t last_visible_ms);
+bool resize_rejected_by_app(int req_w, int req_h, int actual_w, int actual_h, int screen_w, int screen_h);
 
 } // namespace lsm::lnx

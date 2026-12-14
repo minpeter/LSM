@@ -292,6 +292,23 @@ PixelRect compute_opaque_rect(bool is_normal, int win_w, int win_h, int pw, int 
     return {lx0, ly0, lx1 - lx0, ly1 - ly0};
 }
 
+bool guest_size_diverged(int win_w, int win_h, int guest_w, int guest_h, bool is_fullscreen) {
+    if (win_w < 1 || win_h < 1 || guest_w < 1 || guest_h < 1) return false;
+    if (std::abs(win_w - guest_w) > 16) return true;
+    // In fullscreen, macOS clamps window height below its 30-31pt menu bar (e.g. 1053 vs 1080).
+    if (is_fullscreen && guest_h <= win_h && win_h - guest_h <= kMenuBarPt + 6) return false;
+    return std::abs(win_h - guest_h) > 16;
+}
+
+double infer_frame_density(int frame_w, int frame_h, int guest_w, int guest_h, double current_density) {
+    if (frame_w < 1 || frame_h < 1 || guest_w < 1 || guest_h < 1) return current_density;
+    const double dw = double(frame_w) / guest_w;
+    const double dh = double(frame_h) / guest_h;
+    const double r = std::round(dw);
+    if (r >= 1.0 && std::abs(dw - r) < 0.02 && std::abs(dh - r) < 0.02) return r;
+    return current_density;
+}
+
 #ifdef LSM_HAVE_WAYLAND_SHM
 struct SdlPresenter::WlShmGlobals {
     wl_display* dpy = nullptr;
@@ -930,7 +947,9 @@ void SdlPresenter::apply(Op& op) {
             break;
         case Op::Fit:
             // macOS kept its own size (Calculator, Settings, a minimum larger than the tile): float it.
+            // Never float a fullscreen window (macOS's menu bar can clamp fullscreen height below monitor height).
             if (auto it = wins_.find(op.wid); it != wins_.end() && it->second.tiled && !op.w && !it->second.no_fit) {
+                if (it->second.win && (SDL_GetWindowFlags(it->second.win) & SDL_WINDOW_FULLSCREEN)) break;
                 it->second.no_fit = true;
                 float_window(it->second);
             }
@@ -1078,6 +1097,31 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
             hw.popup_y = y;
         }
         hw.g = g;
+        if (geom_changed && hw.g.independent && hw.g.normal() && !hw.g.is_setup_assistant() &&
+            hw.shown && hw.win) {
+            int cw = 0, ch = 0;
+            const bool is_fs = (SDL_GetWindowFlags(hw.win) & SDL_WINDOW_FULLSCREEN) != 0;
+            if (SDL_GetWindowSize(hw.win, &cw, &ch) && cw > 0 && ch > 0 &&
+                guest_size_diverged(cw, ch, g.w, g.h, is_fs)) {
+                const bool should_track = hw.tiled || is_fs || (hw.requested_w == cw && hw.requested_h == ch);
+                if (should_track && !hw.resized_ms && !hw.resize_at) {
+                    if (cw != hw.correct_w || ch != hw.correct_h) {
+                        hw.correct_w = cw;
+                        hw.correct_h = ch;
+                        hw.correct_tries = 0;
+                    }
+                    const int64_t now = now_ms();
+                    if (hw.correct_tries < 2 && now - hw.correct_ms >= 150) {
+                        ++hw.correct_tries;
+                        hw.correct_ms = now;
+                        hw.requested_w = cw;
+                        hw.requested_h = ch;
+                        streamer_->resize_window(g.wid, cw, ch);
+                    }
+                }
+            }
+            redraw(hw);
+        }
         if (undismissed && hw.win && hw.shown) {
             SDL_ShowWindow(hw.win);
 #ifdef LSM_HAVE_WAYLAND_SHM
@@ -1355,12 +1399,14 @@ void SdlPresenter::do_present(uint32_t wid, int w, int h, std::vector<uint8_t>&&
         if (!hw.g.normal()) hw.last_px = px;
     }
     const std::vector<uint8_t>& frame_px = root.shm ? hw.shm_px : px;
-    if (hw.g.w > 0) {
-        // A frame that fits the window gives its pixels per point (1, or 2 on a HiDPI runtime).
+    if (hw.g.w > 0 && hw.g.h > 0) {
+        // A frame that fits the window in BOTH axes gives its pixels per point (1, or 2 on HiDPI).
+        // Checking width alone misclassifies a 1900x1034 fullscreen frame arriving against a stale
+        // 945x1034 tiled guest size (1900/945 = 2.011) as 2x HiDPI!
+        hw.density = infer_frame_density(w, h, hw.g.w, hw.g.h, hw.density);
         const double d = double(w) / hw.g.w;
-        if (d >= 0.98 && std::abs(d - std::round(d)) < 0.02) hw.density = std::round(d);
         // The title bar's colour just right of the traffic lights, to paint over macOS's badge.
-        if (hw.g.buttons.size() == 3 && hw.g.h > 0 && std::abs(double(h) / hw.g.h - d) < 0.05) {
+        if (hw.g.buttons.size() == 3 && std::abs(double(h) / hw.g.h - d) < 0.05) {
             const auto& z = hw.g.buttons[2];
             const int px_x = int((z.x + z.w + 14) * d), px_y = int((z.y + z.h / 2.0) * d);
             if (px_x >= 0 && px_x < w && px_y >= 0 && px_y < h) {
@@ -1371,10 +1417,12 @@ void SdlPresenter::do_present(uint32_t wid, int w, int h, std::vector<uint8_t>&&
     }
     hw.frame_w = hw.g.w;
     hw.frame_h = hw.g.h;
-    if (hw.resized_ms && hw.win && hw.g.w > 0 && hw.g.h > 0) {
+    if (hw.resized_ms && !hw.resize_at && hw.win && hw.g.w > 0 && hw.g.h > 0) {
         int cur_w = 0, cur_h = 0;
+        const bool is_fs = (SDL_GetWindowFlags(hw.win) & SDL_WINDOW_FULLSCREEN) != 0;
         if (SDL_GetWindowSize(hw.win, &cur_w, &cur_h) &&
-            std::abs(hw.g.w - cur_w) <= 16 && std::abs(hw.g.h - cur_h) <= 16) {
+            hw.requested_w == cur_w && hw.requested_h == cur_h &&
+            !guest_size_diverged(cur_w, cur_h, hw.g.w, hw.g.h, is_fs)) {
             hw.resized_ms = 0;
             hw.edge = SDL_HITTEST_NORMAL;
         }
@@ -1459,6 +1507,7 @@ void SdlPresenter::find_addr(HostWin& hw) {
 }
 
 void SdlPresenter::resize(HostWin& hw, int w, int h) {
+    if (!hw.win || (SDL_GetWindowFlags(hw.win) & SDL_WINDOW_FULLSCREEN)) return;
     int cw = 0, ch = 0;
     SDL_GetWindowSize(hw.win, &cw, &ch);
     if (cw == w && ch == h) return;
@@ -1786,19 +1835,23 @@ void SdlPresenter::flush_resizes() {
     const auto now = now_ms();
     for (auto& [wid, hw] : wins_) {
         if (hw.resized_ms && now - hw.resized_ms > kResizeSettleMs) {
-            // Done dragging: send one final trailing resize if macOS hasn't converged to the
-            // settled Linux window size (e.g. an earlier intermediate resize was dropped or matched
-            // requested_w/h before the drag), then refit/redraw cleanly.
+            // Done dragging/transitioning: always verify macOS converged to the settled Linux
+            // window size (handles dropped or out-of-order async AXSize resizes), then refit/redraw.
             hw.resized_ms = 0;
             hw.edge = SDL_HITTEST_NORMAL;
             hw.resize_at = 0;
             int w = 0, h = 0;
+            const bool is_fs = hw.win && (SDL_GetWindowFlags(hw.win) & SDL_WINDOW_FULLSCREEN) != 0;
             if (hw.g.independent && hw.g.normal() && !hw.g.is_setup_assistant() &&
-                hw.win && SDL_GetWindowSize(hw.win, &w, &h) && w > 0 && h > 0 &&
-                (std::abs(w - hw.g.w) > 2 || std::abs(h - hw.g.h) > 2)) {
-                hw.requested_w = w;
-                hw.requested_h = h;
-                streamer_->resize_window(wid, w, h);
+                hw.win && SDL_GetWindowSize(hw.win, &w, &h) && w > 0 && h > 0) {
+                const bool need_sync = hw.requested_w != w || hw.requested_h != h ||
+                                       guest_size_diverged(w, h, hw.g.w, hw.g.h, is_fs) ||
+                                       (!is_fs && (std::abs(w - hw.g.w) > 2 || std::abs(h - hw.g.h) > 2));
+                if (need_sync) {
+                    hw.requested_w = w;
+                    hw.requested_h = h;
+                    streamer_->resize_window(wid, w, h);
+                }
             }
             redraw(hw);
         }
@@ -1809,7 +1862,9 @@ void SdlPresenter::flush_resizes() {
             (hw.requested_w == w && hw.requested_h == h)) continue;
         hw.requested_w = w;
         hw.requested_h = h;
-        if (w != hw.g.w || h != hw.g.h) streamer_->resize_window(wid, w, h);
+        // Always send whenever requested size changed, even if stale hw.g still equals (w, h):
+        // an earlier resize to another size may still be in-flight on macOS.
+        streamer_->resize_window(wid, w, h);
     }
 }
 
@@ -1974,18 +2029,34 @@ void SdlPresenter::handle(const SDL_Event& e) {
         case SDL_EVENT_WINDOW_SHOWN:
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
         case SDL_EVENT_WINDOW_RESIZED:
+        case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+        case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
         case SDL_EVENT_WINDOW_EXPOSED: {
             auto it = wins_.find(wid_of(e.window.windowID));
             if (it != wins_.end() && it->second.shown) {
                 auto& hw = it->second;
-                if (e.type == SDL_EVENT_WINDOW_RESIZED && hw.g.independent && hw.g.normal() && !hw.g.is_setup_assistant()) {
-                    // Throttled, not debounced: macOS resizes along while the edge is still held.
-                    hw.resized_ms = now_ms();
-                    if (!hw.resize_at) hw.resize_at = hw.resized_ms + kResizeEveryMs;
+                const bool size_event = e.type == SDL_EVENT_WINDOW_RESIZED ||
+                                        e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN ||
+                                        e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN ||
+                                        e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+                if (size_event && hw.g.independent && hw.g.normal() && !hw.g.is_setup_assistant()) {
+                    int cw = 0, ch = 0;
+                    const bool changed = e.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                        (SDL_GetWindowSize(hw.win, &cw, &ch) &&
+                         (cw != hw.requested_w || ch != hw.requested_h ||
+                          std::abs(cw - hw.g.w) > 2 || std::abs(ch - hw.g.h) > 2));
+                    if (changed) {
+                        // Throttled, not debounced: macOS resizes along while the edge is still held.
+                        hw.resized_ms = now_ms();
+                        if (!hw.resize_at) hw.resize_at = hw.resized_ms + kResizeEveryMs;
+                        hw.correct_tries = 0;
+                    }
                 }
                 redraw(hw);
             }
-            if (tiling_ && e.type == SDL_EVENT_WINDOW_RESIZED) kick_sync();
+            if (tiling_ && (e.type == SDL_EVENT_WINDOW_RESIZED ||
+                            e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN ||
+                            e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN)) kick_sync();
             break;
         }
         case SDL_EVENT_WINDOW_MOUSE_LEAVE:
