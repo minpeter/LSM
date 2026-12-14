@@ -188,20 +188,30 @@ final class WindowScene {
             return ax.subrole == "AXUnknown" && !ax.closable && ax.title.isEmpty
         }
         var overlays: [CGWindowID: CGWindowID] = [:]
+        var auxPopups: [CGWindowID: CGWindowID] = [:]
         for w in candidates where untitledAuxiliary(w.windowID) {
             // Chess exposes the board as an untitled AXUnknown window that fills
             // the content area. Keep it with its document rather than opening a tile.
+            // Chromium/Electron/Aside custom menus, profile popups, and submenus also
+            // appear as untitled, unclosable AXUnknown layer-0 windows above a real document:
+            // anchor them as menus so Wayland/Hyprland places them in-place instead of
+            // spawning detached floating top-level windows in the center of the monitor.
             guard let index = ids.firstIndex(of: w.windowID) else { continue }
             let possible = documentCandidates.filter {
                 $0.owningApplication?.processID == w.owningApplication?.processID && !untitledAuxiliary($0.windowID)
             }.map(\.windowID)
-            overlays[w.windowID] = ids[..<index].reversed().first { id in
+            if let cover = ids[..<index].reversed().first(where: { id in
                 guard possible.contains(id), let frame = frames[id] else { return false }
                 return frame.contains(w.frame) && abs(frame.minX - w.frame.minX) <= 1 &&
                     abs(frame.maxX - w.frame.maxX) <= 1 && abs(frame.maxY - w.frame.maxY) <= 1
+            }) {
+                overlays[w.windowID] = cover
+            } else if w.windowLayer == 0,
+                      let owner = ids[..<index].reversed().first(where: { possible.contains($0) }) ?? possible.first {
+                auxPopups[w.windowID] = owner
             }
         }
-        let documents = documentCandidates.filter { overlays[$0.windowID] == nil }
+        let documents = documentCandidates.filter { overlays[$0.windowID] == nil && auxPopups[$0.windowID] == nil }
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var next: [CGWindowID: WindowNode] = [:]
         for w in candidates {
@@ -239,6 +249,9 @@ final class WindowScene {
             } else if let cover = overlays[wid] {
                 kind = .overlay
                 parent = cover
+            } else if let owner = auxPopups[wid] {
+                kind = .menu
+                parent = owner
             } else if explicitParent != 0, explicitParent != wid,
                       ["AXScrollArea", "AXPopover", "AXMenu", "AXHelpTag", "AXTooltip"].contains(role) {
                 kind = role == "AXMenu" ? .menu :

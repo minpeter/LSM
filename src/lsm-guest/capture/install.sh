@@ -82,6 +82,8 @@ codesign --verify "$stage"
 # The running helper holds the old build; LSM opens the new one when it connects.
 pkill -u "$(id -u)" -x LSMCapture 2>/dev/null && sleep 0.5 || true
 /usr/bin/ditto "$stage" "$app"
+# Kill any stale instance that a running lsm session may have respawned during ditto.
+pkill -u "$(id -u)" -x LSMCapture 2>/dev/null || true
 
 # Start at login, so the helper is ready when LSM connects instead of starting then.
 agent="$HOME/Library/LaunchAgents/org.lsm.capture.plist"
