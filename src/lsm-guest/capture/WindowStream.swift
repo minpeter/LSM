@@ -1,7 +1,9 @@
 import Compression
+import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import os
 import ScreenCaptureKit
 
 final class WindowOutput: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
@@ -9,6 +11,11 @@ final class WindowOutput: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
     let token: UUID
     let mailbox: VideoMailbox
     private let failure: @Sendable (CGWindowID, UUID, any Error) -> Void
+    private let frameCounter = OSAllocatedUnfairLock(initialState: 0)
+
+    var streamFrames: Int {
+        frameCounter.withLock { $0 }
+    }
 
     init(id: CGWindowID, token: UUID, mailbox: VideoMailbox,
          failure: @escaping @Sendable (CGWindowID, UUID, any Error) -> Void) {
@@ -31,7 +38,27 @@ final class WindowOutput: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
               CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_32BGRA else { return }
         let w = CVPixelBufferGetWidth(pixels), h = CVPixelBufferGetHeight(pixels)
         guard (1...4096).contains(w), (1...4096).contains(h) else { return }
+        frameCounter.withLock { $0 += 1 }
         mailbox.push(Capture(buffer: pixels), id: id, token: token)
+    }
+
+    static func pixelBuffer(from image: CGImage) -> CVPixelBuffer? {
+        let w = image.width, h = image.height
+        guard (1...4096).contains(w), (1...4096).contains(h) else { return nil }
+        var buffer: CVPixelBuffer?
+        guard CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess,
+              let pixels = buffer else { return nil }
+        guard CVPixelBufferLockBaseAddress(pixels, []) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixels, []) }
+        guard let base = CVPixelBufferGetBaseAddress(pixels) else { return nil }
+        let stride = CVPixelBufferGetBytesPerRow(pixels)
+        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: stride, space: colorSpace, bitmapInfo: bitmapInfo) else { return nil }
+        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return pixels
     }
 }
 

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import Darwin
 import Foundation
 import Metal
@@ -31,6 +32,10 @@ final class CaptureService {
         let config: SCStreamConfiguration
     }
 
+    private struct FilterBox: @unchecked Sendable {
+        let filter: SCContentFilter
+    }
+
     private static func configuration(size: CGSize, pointPixelScale: CGFloat, fps: Int32) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         let scale = min(max(pointPixelScale, 1), 4096 / max(size.width, size.height))
@@ -38,14 +43,43 @@ final class CaptureService {
         config.height = max(1, Int((size.height * scale).rounded()))
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.minimumFrameInterval = CMTime(value: 1, timescale: fps)
-        // One buffer can wait in the mailbox while the stream fills the next ones.
-        config.queueDepth = 2
+        // Three buffers prevent replayd from dropping trailing Chromium repaint frames.
+        config.queueDepth = 3
         config.includeChildWindows = false
         config.ignoreShadowsSingleWindow = true
         config.ignoreGlobalClipSingleWindow = true
         config.shouldBeOpaque = false
         config.showsCursor = false
         return config
+    }
+
+    // Seed an initial frame via SCScreenshotManager so static menus, nested submenus,
+    // toolbar popovers, and newly resized windows render immediately instead of sitting
+    // at frames:0 waiting for ScreenCaptureKit to observe a post-start repaint.
+    private static func seedFrame(id: CGWindowID, token: UUID, filter: FilterBox,
+                                  config: ConfigBox, mailbox: VideoMailbox) async {
+        do {
+            let image = try await SCScreenshotManager.captureImage(
+                contentFilter: filter.filter, configuration: config.config)
+            if let pixels = WindowOutput.pixelBuffer(from: image) {
+                mailbox.push(Capture(buffer: pixels), id: id, token: token)
+            }
+        } catch {}
+    }
+
+    private func scheduleSeed(id: CGWindowID, token: UUID, delayMs: Int, maxStreamFrames: Int) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard let self, let box = self.mailbox, !box.stopped,
+                  let activeValue = self.active[id], activeValue.token == token,
+                  activeValue.output.streamFrames <= maxStreamFrames,
+                  let node = self.scene.nodes[id] else { return }
+            let filter = FilterBox(filter: SCContentFilter(desktopIndependentWindow: node.source))
+            let scale = CGFloat(filter.filter.pointPixelScale)
+            let config = ConfigBox(config: Self.configuration(
+                size: node.bounds.size, pointPixelScale: scale, fps: activeValue.fps))
+            await Self.seedFrame(id: id, token: token, filter: filter, config: config, mailbox: box)
+        }
     }
 
     private let scene = WindowScene()
@@ -218,7 +252,7 @@ final class CaptureService {
             if previous != lastPacket { burst = Date(timeIntervalSinceNow: 1.5) }
             lastPacket = previous
             let menuOpen = active.keys.contains { scene.nodes[$0]?.kind == .menu }
-            let waitMs = burst > Date() ? 40 : (menuOpen ? 80 : 1500)
+            let waitMs = burst > Date() ? 80 : (menuOpen ? 160 : 1500)
             if await waker.wait(waitMs) { burst = Date(timeIntervalSinceNow: 1.5) }
         }
         clipTask.cancel()
@@ -227,21 +261,27 @@ final class CaptureService {
         let tearingDown = active.values.map { StreamBox(stream: $0.stream, output: $0.output) }
         active.removeAll()
         failed.removeAll()
-        await withTaskGroup(of: Void.self) { group in
-            for item in tearingDown {
-                group.addTask {
-                    try? item.stream.removeStreamOutput(item.output, type: .screen)
-                    try? await item.stream.stopCapture()
+        for item in tearingDown {
+            try? item.stream.removeStreamOutput(item.output, type: .screen)
+        }
+        // Release mailbox immediately so a reconnecting client connects in <10ms instead of
+        // waiting 5-20s behind replayd stopCapture() teardown.
+        mailbox = nil
+        if !tearingDown.isEmpty {
+            Task.detached {
+                await withTaskGroup(of: Void.self) { group in
+                    for item in tearingDown {
+                        group.addTask { try? await item.stream.stopCapture() }
+                    }
                 }
             }
         }
-        mailbox = nil
     }
 
     private func reconcile(_ box: VideoMailbox, scenePacket: String, previous: inout String) async {
-        var starting: [(CGWindowID, UUID, StreamBox)] = []
+        var starting: [(CGWindowID, UUID, StreamBox, FilterBox, ConfigBox)] = []
         var stopping: [StreamBox] = []
-        var resizing: [(CGWindowID, UUID, StreamBox, ConfigBox)] = []
+        var resizing: [(CGWindowID, UUID, StreamBox, ConfigBox, Bool)] = []
         for (id, value) in active {
             guard let node = scene.nodes[id] else {
                 active.removeValue(forKey: id)
@@ -253,12 +293,13 @@ final class CaptureService {
             // A window being resized keeps its stream: restarting it for every new size would
             // deliver no frames at all while an edge is dragged.
             let wantFps = targetFps(for: id, currentFps: value.fps)
-            if size != value.dimensions || wantFps != value.fps || currentScale != value.pointPixelScale {
+            let sizeChanged = size != value.dimensions || currentScale != value.pointPixelScale
+            if sizeChanged || wantFps != value.fps {
                 active[id]?.dimensions = size
                 active[id]?.fps = wantFps
                 active[id]?.pointPixelScale = currentScale
                 let config = Self.configuration(size: size, pointPixelScale: currentScale, fps: wantFps)
-                resizing.append((id, value.token, StreamBox(stream: value.stream, output: value.output), ConfigBox(config: config)))
+                resizing.append((id, value.token, StreamBox(stream: value.stream, output: value.output), ConfigBox(config: config), sizeChanged))
             }
         }
         failed = failed.filter { scene.nodes[$0.key] != nil }
@@ -284,7 +325,8 @@ final class CaptureService {
                 let value = Active(stream: stream, dimensions: size, pointPixelScale: pointPixelScale,
                                    fps: wantFps, token: token, output: output)
                 active[id] = value
-                starting.append((id, token, StreamBox(stream: stream, output: output)))
+                starting.append((id, token, StreamBox(stream: stream, output: output),
+                                 FilterBox(filter: filter), ConfigBox(config: config)))
             } catch {
                 let count = recordFailure(for: id)
                 if scene.onScreen(id) && (node.kind == .document || count <= 3) {
@@ -297,19 +339,25 @@ final class CaptureService {
             previous = scenePacket
             box.update(scenePacket, allowed: active.mapValues(\.token))
         }
+        // Tear down closed streams asynchronously so stopping an old window/menu never delays
+        // starting a newly opened submenu, popover, or dialog.
         if !stopping.isEmpty {
-            await withTaskGroup(of: Void.self) { group in
-                for item in stopping {
-                    group.addTask {
-                        try? item.stream.removeStreamOutput(item.output, type: .screen)
-                        try? await item.stream.stopCapture()
+            for item in stopping {
+                try? item.stream.removeStreamOutput(item.output, type: .screen)
+            }
+            let toStop = stopping
+            Task.detached {
+                await withTaskGroup(of: Void.self) { group in
+                    for item in toStop {
+                        group.addTask { try? await item.stream.stopCapture() }
                     }
                 }
             }
         }
+
         if !resizing.isEmpty {
             let resizeFailures = await withTaskGroup(of: (CGWindowID, UUID, StreamBox)?.self) { group in
-                for (id, token, item, cfg) in resizing {
+                for (id, token, item, cfg, _) in resizing {
                     group.addTask {
                         do {
                             try await item.stream.updateConfiguration(cfg.config)
@@ -332,10 +380,11 @@ final class CaptureService {
                 active.removeValue(forKey: id)
                 waker.kick()
             }
+
         }
         if !starting.isEmpty {
             let startResults = await withTaskGroup(of: (CGWindowID, UUID, (any Error)?).self) { group in
-                for (id, token, item) in starting {
+                for (id, token, item, _, _) in starting {
                     group.addTask {
                         do {
                             try await item.stream.startCapture()
@@ -354,6 +403,15 @@ final class CaptureService {
                     streamFailed(id, token: token, error: error)
                 } else if active[id]?.token == token {
                     failed.removeValue(forKey: id)
+                    // If SCStream has not delivered a frame within 200ms (e.g. a static menu,
+                    // nested submenu, or toolbar popover that finished painting before startCapture),
+                    // seed one frame via SCScreenshotManager without contending with startCapture().
+                    scheduleSeed(id: id, token: token, delayMs: 200, maxStreamFrames: 0)
+                    // For newly opened document windows (e.g. Settings shell before WebUI paints),
+                    // also do one 650ms fallback snapshot only if SCStream stalled at <=1 frame.
+                    if scene.nodes[id]?.kind == .document {
+                        scheduleSeed(id: id, token: token, delayMs: 650, maxStreamFrames: 1)
+                    }
                 }
             }
         }
@@ -380,7 +438,65 @@ final class CaptureService {
     }
 }
 
+// Synchronize live Carbon TIS input sources & Caps Lock Roman switch state from user defaults
+// so Korean 2-Set (and Caps Lock 한/영 toggle) works immediately in the running macOS session
+// even after `defaults write com.apple.HIToolbox ...` without requiring a logout/login.
+@MainActor
+private func syncLiveInputSources() {
+    let hitoolbox = UserDefaults(suiteName: "com.apple.HIToolbox")
+    let enabledList = hitoolbox?.array(forKey: "AppleEnabledInputSources") as? [[String: Any]] ?? []
+    let wantsKorean2Set = enabledList.contains { entry in
+        (entry["Input Mode"] as? String) == "com.apple.inputmethod.Korean.2SetKorean"
+    }
+    let romanGlobal = UserDefaults.standard.object(forKey: "TISRomanSwitchState") as? Int
+    let romanHitoolbox = hitoolbox?.object(forKey: "TISRomanSwitchState") as? Int
+    let wantsRomanSwitch = (romanGlobal == 1) || (romanHitoolbox == 1)
+    guard wantsKorean2Set || wantsRomanSwitch else { return }
+
+    func findSource(_ id: String) -> TISInputSource? {
+        let filter = [kTISPropertyInputSourceID as String: id] as CFDictionary
+        guard let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource] else {
+            return nil
+        }
+        return list.first
+    }
+    func sourceID(_ src: TISInputSource) -> String? {
+        guard let raw = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else { return nil }
+        return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+    }
+
+    if wantsKorean2Set {
+        for id in ["com.apple.keylayout.US", "com.apple.inputmethod.Korean", "com.apple.inputmethod.Korean.2SetKorean"] {
+            if let src = findSource(id) {
+                _ = TISEnableInputSource(src)
+            }
+        }
+        // Ensure Korean 2-Set is in AppleInputSourceHistory so Caps Lock Roman switch knows which
+        // non-Roman input source to toggle to, while preserving the user's current selection.
+        let history = hitoolbox?.array(forKey: "AppleInputSourceHistory") as? [[String: Any]] ?? []
+        let historyHasKorean = history.contains { entry in
+            (entry["Input Mode"] as? String) == "com.apple.inputmethod.Korean.2SetKorean"
+        }
+        if !historyHasKorean, let kr = findSource("com.apple.inputmethod.Korean.2SetKorean") {
+            let prev = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+            let prevID = sourceID(prev)
+            _ = TISSelectInputSource(kr)
+            if let prevID, prevID != "com.apple.inputmethod.Korean.2SetKorean", let back = findSource(prevID) {
+                _ = TISSelectInputSource(back)
+            }
+        }
+    }
+    if wantsRomanSwitch {
+        typealias SetRomanFn = @convention(c) (UInt8) -> OSStatus
+        if let ptr = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "TISSetRomanSwitchState") {
+            let setRoman = unsafeBitCast(ptr, to: SetRomanFn.self)
+            _ = setRoman(1)
+        }
+    }
+}
+
 _ = NSApplication.shared
+syncLiveInputSources()
 if CommandLine.arguments.contains("--request") {
     if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
     let prompt = ["AXTrustedCheckOptionPrompt": true]

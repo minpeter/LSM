@@ -102,10 +102,12 @@ final class WindowScene {
     private let system: AXUIElement = {
         let element = AXUIElementCreateSystemWide()
         // The helper uses this timeout for observers and window elements returned by AX,
-        // too. 0.25s avoids false timeouts on busy Chromium/Electron apps without stalling the scene.
-        AXUIElementSetMessagingTimeout(element, 0.25)
+        // too. 0.12s prevents multi-second MainActor stalls when Chromium/Electron opens modals.
+        AXUIElementSetMessagingTimeout(element, 0.12)
         return element
     }()
+    private var appPolicyCache: [pid_t: NSApplication.ActivationPolicy] = [:]
+    private var childrenScannedFor: [pid_t: Set<CGWindowID>] = [:]
     private var axByID: [CGWindowID: AXWindow] = [:]
     private var inWindow: [CGWindowID: CGWindowID] = [:]
     private var lastDocument: [pid_t: CGWindowID] = [:]
@@ -141,7 +143,7 @@ final class WindowScene {
     }
 
     @discardableResult
-    private func record(_ ax: AXUIElement, pid: pid_t, knownWID: CGWindowID? = nil, under container: CGWindowID = 0, depth: Int = 0) -> Bool {
+    private func record(_ ax: AXUIElement, pid: pid_t, knownWID: CGWindowID? = nil, under container: CGWindowID = 0, depth: Int = 0, scanChildren: Bool = true) -> Bool {
         var timedOut = false
         let wid: CGWindowID
         if let knownWID {
@@ -178,24 +180,33 @@ final class WindowScene {
         }
         guard depth < 2, wid != 0 else { return timedOut }
         let sheets = attribute(ax, "AXSheets") as? [AXUIElement] ?? []
-        let children = depth == 0 ? (attribute(ax, kAXChildrenAttribute) as? [AXUIElement] ?? []) : []
+        let children = (depth == 0 && (scanChildren || panel))
+            ? (attribute(ax, kAXChildrenAttribute) as? [AXUIElement] ?? []) : []
         for child in children + sheets {
             let (cid, childTimedOut) = idWithTimeout(child)
             if childTimedOut { timedOut = true }
             if cid != 0 && cid != wid {
-                if record(child, pid: pid, knownWID: cid, under: wid, depth: depth + 1) { timedOut = true }
+                if record(child, pid: pid, knownWID: cid, under: wid, depth: depth + 1, scanChildren: scanChildren) { timedOut = true }
             }
         }
         return timedOut
     }
 
+    private func activationPolicy(for pid: pid_t) -> NSApplication.ActivationPolicy? {
+        if let cached = appPolicyCache[pid] { return cached }
+        guard let running = NSRunningApplication(processIdentifier: pid) else { return nil }
+        let policy = running.activationPolicy
+        appPolicyCache[pid] = policy
+        return policy
+    }
+
     private func candidate(_ w: SCWindow) -> Bool {
         guard w.isOnScreen, let app = w.owningApplication, app.processID != getpid(),
-              let running = NSRunningApplication(processIdentifier: app.processID),
+              let policy = activationPolicy(for: app.processID),
               w.frame.width >= 8, w.frame.height >= 8 else { return false }
         // Background agents only show normal-level windows when they ask the
         // user something (permission warnings, installers, password prompts).
-        guard running.activationPolicy == .regular ||
+        guard policy == .regular ||
               (w.windowLayer >= 0 && w.windowLayer <= Int(CGWindowLevelForKey(.modalPanelWindow))) else { return false }
         let bundle = app.bundleIdentifier.lowercased()
         let blocked = ["com.apple.notificationcenterui", "com.apple.notificationcenter",
@@ -241,8 +252,22 @@ final class WindowScene {
         let candidateIDs = Set(candidates.map(\.windowID))
         frames = Dictionary(candidates.map { ($0.windowID, $0.frame) }, uniquingKeysWith: { a, _ in a })
         let pids = Set(candidates.compactMap { $0.owningApplication?.processID })
-        let runningPids = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
-        everReportedWindows.formIntersection(runningPids)
+        var candidateIDsByPid: [pid_t: Set<CGWindowID>] = [:]
+        for w in candidates {
+            if let pid = w.owningApplication?.processID {
+                candidateIDsByPid[pid, default: []].insert(w.windowID)
+            }
+        }
+        // Prune exited PIDs via kill(pid, 0) instead of NSWorkspace.runningApplications XPC spam.
+        everReportedWindows = everReportedWindows.filter { pid in pids.contains(pid) || kill(pid, 0) == 0 }
+        appPolicyCache = appPolicyCache.filter { pid, _ in pids.contains(pid) || kill(pid, 0) == 0 }
+        for pid in Array(childrenScannedFor.keys) {
+            if let current = candidateIDsByPid[pid] {
+                childrenScannedFor[pid]?.formIntersection(current)
+            } else {
+                childrenScannedFor.removeValue(forKey: pid)
+            }
+        }
         buttonCache = buttonCache.filter { candidateIDs.contains($0.key) }
         let previousAxByID = axByID
         axByID.removeAll(keepingCapacity: true)
@@ -270,7 +295,28 @@ final class WindowScene {
                     reportedWindows.insert(pid)
                     everReportedWindows.insert(pid)
                     for win in axWindows {
-                        if record(win, pid: pid) { timedOut = true }
+                        if record(win, pid: pid, scanChildren: false) { timedOut = true }
+                    }
+                    // Only walk kAXChildrenAttribute ONCE when this app gains a brand-new
+                    // layer-0 non-titlebar SCWindow that top-level AXWindows/AXSheets did not
+                    // already identify (never re-scan on every 40ms poll for AX-less popups/badges).
+                    let pidCandidates = candidateIDsByPid[pid] ?? []
+                    let alreadyScanned = childrenScannedFor[pid] ?? []
+                    let needsChildScan = candidates.contains { w in
+                        guard w.owningApplication?.processID == pid else { return false }
+                        let wid = w.windowID
+                        guard axByID[wid] == nil, inWindow[wid] == nil, !alreadyScanned.contains(wid) else { return false }
+                        if w.windowLayer >= Int(CGWindowLevelForKey(.popUpMenuWindow)) { return false }
+                        if w.windowLayer == 0 && w.frame.width <= 100 && w.frame.height <= 40 { return false }
+                        return true
+                    }
+                    if needsChildScan && !timedOut {
+                        for win in axWindows {
+                            if record(win, pid: pid, scanChildren: true) { timedOut = true }
+                        }
+                        if !timedOut {
+                            childrenScannedFor[pid, default: []].formUnion(pidCandidates)
+                        }
                     }
                 }
             case .timedOut:

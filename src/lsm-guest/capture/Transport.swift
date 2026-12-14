@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import OSLog
 import Security
 
 // Only reachable by the VM account over SSH. A video consumer and the input relay
@@ -84,7 +85,7 @@ final class Connection: @unchecked Sendable {
         self.fd = fd
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout.size(ofValue: yes)))
-        var timeout = timeval(tv_sec: 3, tv_usec: 0)
+        var timeout = timeval(tv_sec: 8, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
     }
 
@@ -255,7 +256,7 @@ final class VideoMailbox: @unchecked Sendable {
         condition.unlock()
         if isEnded { return true }
         if let peer, peer.isClosedByPeer() { return true }
-        return idle > .seconds(2)
+        return idle > .seconds(4)
     }
 
     func finish() {
@@ -288,9 +289,17 @@ final class VideoMailbox: @unchecked Sendable {
         condition.unlock()
         defer { finish() }
         guard peer.send("H 1") else { return }
-        // Linux drops a connection that stays silent for 5 s. Unchanged frames send nothing.
+        // Linux drops a connection that stays silent for 10 s. Keep sending "K" every 1 s
+        // proactively (even before encoding bursts) so keepalives are never starved.
+        let tlog = Logger(subsystem: "org.lsm.capture", category: "transport")
         let clock = ContinuousClock()
         var lastSent = clock.now
+        func touchSent() {
+            lastSent = clock.now
+            condition.lock()
+            lastActivity = lastSent
+            condition.unlock()
+        }
         while true {
             condition.lock()
             if !ended, scene == nil, clipboard == nil, notice == nil, order.isEmpty {
@@ -308,10 +317,23 @@ final class VideoMailbox: @unchecked Sendable {
             var previous = nextID.flatMap { sent.removeValue(forKey: $0) }
             let full = nextID.flatMap { lastFull[$0] } ?? .distantPast
             condition.unlock()
-            if let nextNotice, !peer.send(nextNotice) { return }
+            if let nextNotice {
+                if !peer.send(nextNotice) { tlog.warning("video writer exit: notice send failed errno=\(errno)"); return }
+                touchSent()
+            }
             if done { return }
-            if let nextScene, !peer.send(nextScene) { return }
-            if let nextClip, !peer.send(nextClip) { return }
+            if let nextScene {
+                if !peer.send(nextScene) { tlog.warning("video writer exit: scene send failed errno=\(errno)"); return }
+                touchSent()
+            }
+            if let nextClip {
+                if !peer.send(nextClip) { tlog.warning("video writer exit: clip send failed errno=\(errno)"); return }
+                touchSent()
+            }
+            if clock.now - lastSent >= .seconds(1) {
+                if !peer.send("K") { tlog.warning("video writer exit: pre-frame keepalive failed errno=\(errno)"); return }
+                touchSent()
+            }
             if let id = nextID, let entry {
                 // A whole frame every 5 min while the window changes, should the host ever have
                 // missed a region.
@@ -325,26 +347,14 @@ final class VideoMailbox: @unchecked Sendable {
                 }
                 condition.unlock()
                 if stillValid, let parts {
-                    if !peer.send(parts) { return }
-                    lastSent = clock.now
-                    condition.lock()
-                    lastActivity = lastSent
-                    condition.unlock()
+                    if !peer.send(parts) { tlog.warning("video writer exit: frame send failed wid=\(id) errno=\(errno)"); return }
+                    touchSent()
                 }
             }
-            if nextScene != nil || nextClip != nil || nextNotice != nil {
-                lastSent = clock.now
-                condition.lock()
-                lastActivity = lastSent
-                condition.unlock()
-            }
-            if peer.isClosedByPeer() { return }
+            if peer.isClosedByPeer() { tlog.info("video writer exit: peer closed"); return }
             if clock.now - lastSent >= .seconds(1) {
-                if !peer.send("K") { return }
-                lastSent = clock.now
-                condition.lock()
-                lastActivity = lastSent
-                condition.unlock()
+                if !peer.send("K") { tlog.warning("video writer exit: keepalive failed errno=\(errno)"); return }
+                touchSent()
             }
         }
     }

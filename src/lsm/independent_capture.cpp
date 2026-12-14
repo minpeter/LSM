@@ -68,7 +68,7 @@ bool CaptureConnection::connect_vsock(int port, const std::string& hello,
     proc_.in_w = writer;
     vsock_ = true;
     const bool sent = send("AUTH " + secret) && send(hello);
-    const bool got = sent && line(reply, running, 1500, 4096);
+    const bool got = sent && line(reply, running, 3500, 4096);
     if (got && (reply == "H 1" || reply.starts_with("E "))) return true;
 
     // Only clear the global token on auth failure (peer closed before sending H 1 / E ),

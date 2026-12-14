@@ -56,7 +56,7 @@ void Streamer::independent_watch() {
                                                       "independent window capture connected (older LSMCapture: run lsm capture-setup)") +
                            (video.over_vsock() ? " over vsock" : " over SSH"));
             after_connect();
-            while (running() && video.line(line, running_, 5000, 2'000'000)) {
+            while (running() && video.line(line, running_, 10000, 2'000'000)) {
                 if (line == "K") continue;
                 if (line.starts_with("S ")) {
                     int w = 0, h = 0;
@@ -345,7 +345,14 @@ void Streamer::independent_input() {
         auto authorize = [&](const std::string& operation) { return request(operation + " " + id) == "OK"; };
         if (event.kind == Input::Release) { release(); continue; }
         if (event.kind == Input::Resize) {
-            request("resize " + id + " " + std::to_string(event.x) + " " + std::to_string(event.y));
+            const std::string reply = request("resize " + id + " " + std::to_string(event.x) + " " + std::to_string(event.y));
+            if (reply == "NO") {
+                Win window;
+                if (lookup(event.wid, window) && window.normal() &&
+                    (std::abs(window.w - event.x) > 16 || std::abs(window.h - event.y) > 16)) {
+                    out_.arranged(event.wid, false);
+                }
+            }
             continue;
         }
         if (event.kind == Input::Focus) {

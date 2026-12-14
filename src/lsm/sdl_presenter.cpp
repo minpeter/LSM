@@ -737,6 +737,14 @@ void SdlPresenter::do_present(uint32_t wid, int w, int h, std::vector<uint8_t>&&
     }
     hw.frame_w = hw.g.w;
     hw.frame_h = hw.g.h;
+    if (hw.resized_ms && hw.win && hw.g.w > 0 && hw.g.h > 0) {
+        int cur_w = 0, cur_h = 0;
+        if (SDL_GetWindowSize(hw.win, &cur_w, &cur_h) &&
+            std::abs(hw.g.w - cur_w) <= 16 && std::abs(hw.g.h - cur_h) <= 16) {
+            hw.resized_ms = 0;
+            hw.edge = SDL_HITTEST_NORMAL;
+        }
+    }
     if (!hw.shown) {
         // Wayland won't map an xdg_surface until a buffer is committed after show/configure,
         // so show first, present immediately, and re-present on EXPOSED if configure lands later.
@@ -1020,7 +1028,7 @@ SDL_FRect SdlPresenter::viewport(const HostWin& hw) {
     int w = 0, h = 0;
     SDL_GetWindowSize(hw.win, &w, &h);
     if (hw.tw <= 0 || hw.th <= 0 || w <= 0 || h <= 0) return {};
-    if (hw.resized_ms) {
+    if (hw.resized_ms && (!hw.tiled || hw.edge != SDL_HITTEST_NORMAL)) {
         // The user is dragging a Linux edge and macOS follows a few frames behind. Keep the last
         // frame at its own size, against the edges that stay put, like a native window that
         // hasn't redrawn yet. Centring or scaling it would make the content slide and pulse.

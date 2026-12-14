@@ -512,7 +512,7 @@ void Streamer::after_connect() {
             "$.TISEnableInputSource(s);$.TISSelectInputSource(s);'ok'";
         const bool preserve_cjk = env("KEYBOARD").empty() && (host_kb == "us" || host_kb == "kr" || host_kb == "jp");
         const std::string cjk_guard = preserve_cjk
-            ? "defaults read com.apple.HIToolbox AppleSelectedInputSources 2>/dev/null | grep -qE 'com\\.apple\\.inputmethod\\.|Korean|Hangul|Kotoeri|SCIM|TCIM|TYIM' || "
+            ? "{ defaults read com.apple.HIToolbox AppleSelectedInputSources 2>/dev/null; defaults read com.apple.HIToolbox AppleCurrentKeyboardLayoutInputSourceID 2>/dev/null; } | grep -qE 'com\\.apple\\.inputmethod\\.|Korean|Hangul|2SetHangul|Kotoeri|SCIM|TCIM|TYIM' || "
             : "";
         // Starting osascript costs about half a second: skip it when macOS already uses the layout
         // or when a CJK/Korean IME is currently active.
