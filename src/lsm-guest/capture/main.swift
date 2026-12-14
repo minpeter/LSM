@@ -53,8 +53,10 @@ final class CaptureService {
             return v
         }
         guard version >= 2 else { return 20 }
+        // ScreenCaptureKit already suspends static streams natively (frameStatus=.idle);
+        // never call updateConfiguration() on an idle timer or replayd/ControlCenter will thrash.
         let focused = (scene.keyFocus == 0 || id == scene.keyFocus)
-        if isSoftwareGPU { return focused ? 24 : 4 }
+        if isSoftwareGPU { return focused ? 30 : 6 }
         return focused ? 60 : 15
     }
 
@@ -86,6 +88,7 @@ final class CaptureService {
     private func input(_ line: String) -> String {
         guard let mailbox, !mailbox.stopped else { return "NO" }
         let parts = line.split(separator: " ")
+        if parts.first == "wake" { return "OK" }
         guard parts.count >= 2, let id = CGWindowID(parts[1]) else { return "NO" }
         // A click or a focus change can open a menu or a window: look at the scene right after.
         if parts[0] != "key" { waker.kick() }
@@ -155,7 +158,8 @@ final class CaptureService {
             // it on screen. Otherwise sleep until something changes.
             if previous != lastPacket { burst = Date(timeIntervalSinceNow: 0.4) }
             lastPacket = previous
-            if await waker.wait(burst > Date() ? 40 : 2000) { burst = Date(timeIntervalSinceNow: 0.4) }
+            let waitMs = burst > Date() ? 40 : 5000
+            if await waker.wait(waitMs) { burst = Date(timeIntervalSinceNow: 0.4) }
         }
         waker.stop()
         box.finish()

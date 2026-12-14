@@ -258,8 +258,8 @@ void Streamer::independent_input() {
             buttons.clear();
         }
     };
-    auto request = [&](const std::string& command) {
-        ++asked_;
+    auto request = [&](const std::string& command, bool count = true) {
+        if (count) ++asked_;
         std::string reply;
         if (!watching()) { relay.reset(); return reply; }
         if (!relay) {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-command Omarchy 4.6 setup for LSM (Linux Subsystem for macOS)
-# Prebuilt Reims (~20s) + Patched LSM (Hyprland 0.54+, hyprbars:no_bar, vsock independent capture)
+# Prebuilt Reims (~20s) + Zero-CLT Prebuilt LSMCapture (~2.7s) + Patched LSM (Hyprland 0.54+, hyprbars:no_bar, vsock)
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,7 +20,7 @@ lsm prepare
 
 echo "[4/5] Applying optimal Omarchy 4.6 LSM defaults..."
 lsm config window-mode tiled
-lsm config preload-apps 1
+lsm config preload-apps 0
 
 echo "[5/5] Verifying environment with lsm doctor..."
 lsm doctor || true
@@ -28,8 +28,11 @@ lsm doctor || true
 cat << 'NEXT'
 
 Done! Next steps:
-  1. First time only:   lsm setup --accept-license
-  2. Install an app:    lsm install ~/Downloads/Aside.dmg
-  3. Enable fast vsock: lsm capture-setup && lsm config capture-mode independent
-  4. Launch app:        lsm run at.studio.AsideBrowser
+  1. First time only:    lsm setup --accept-license
+  2. Install an app:     lsm install ~/Downloads/Aside.dmg
+  3. Zero-CLT capture:   lsm capture-setup && lsm config capture-mode independent   (~2.7s prebuilt!)
+  4. Launch app:         lsm run at.studio.AsideBrowser
+  5. Mount macOS home:   lsm mount        (mounts ~/MacHome via sshfs)
+  6. Instant freeze:     lsm pause        (drops QEMU CPU to ~1%, wakes on next lsm run)
+  7. Benchmark latency:  lsm bench com.apple.TextEdit 15
 NEXT

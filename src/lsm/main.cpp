@@ -511,6 +511,23 @@ int cmd_desktop(const std::vector<std::string>& rest) {
         named.name = rest[1];
         app = &named;
     }
+    if (!remove) {
+        const std::string local_icon = lsm_root() + "/icons/" + id + ".png";
+        if (!fs::exists(local_icon) && vm_running() && ssh_ready(2000)) {
+            std::error_code ec;
+            fs::create_directories(lsm_root() + "/icons", ec);
+            auto ex = ssh_argv(kSshPort);
+            ex.push_back(
+                std::string(R"SH(bid=)SH") + sh_quote(id) + R"SH(; p=""; for d in /Applications "$HOME/Applications" /System/Applications; do for a in "$d"/*.app; do [ "$(defaults read "$a/Contents/Info" CFBundleIdentifier 2>/dev/null)" = "$bid" ] && { p="$a"; break 2; }; done; done; if [ -n "$p" ]; then ic=$(defaults read "$p/Contents/Info" CFBundleIconFile 2>/dev/null); [ -n "$ic" ] && [[ "$ic" != *.icns ]] && ic="$ic.icns"; [ -f "$p/Contents/Resources/$ic" ] && sips -s format png -z 256 256 "$p/Contents/Resources/$ic" --out /tmp/lsm-icon.png >/dev/null 2>&1 && echo OK; fi)SH"
+            );
+            std::string out;
+            if (run(ex, &out, 15000) == 0 && out.find("OK") != std::string::npos) {
+                auto cp = scp_argv(kSshPort);
+                cp.insert(cp.end(), {"wsm@127.0.0.1:/tmp/lsm-icon.png", local_icon});
+                run(cp, nullptr, 15000);
+            }
+        }
+    }
     HostDesktop d = detect_desktop();
     std::string err;
     if (!set_menu(d, id, app, !remove, err)) { std::cerr << err << "\n"; return 1; }
@@ -596,6 +613,9 @@ void usage() {
         "  lsm-launcher                   the LSM app: all of the above in a window\n"
         "  lsm shell [command]            shell (or one command) inside the runtime\n"
         "  lsm stop                       shut the runtime down\n"
+        "  lsm mount [dir]                mount macOS home (~MacHome) via sshfs\n"
+        "  lsm unmount [dir]              unmount macOS home\n"
+        "  lsm bench [bundle] [keys]      benchmark input-to-pixel latency & vsock throughput\n"
         "  lsm config [key [value]]       show or change a setting\n"
         "  lsm --version                  print the version\n\n"
         "By using `lsm setup --accept-license` you accept Apple's macOS Software License Agreement\n"
@@ -689,6 +709,36 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (cmd == "config") return cmd_config(rest);
+    if (cmd == "mount") {
+        const std::string target = rest.empty() ? (std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/MacHome") : rest[0];
+        if (!ensure_running() || !ssh_ready(15000)) return 1;
+        std::error_code ec;
+        fs::create_directories(target, ec);
+        // Clean up any stale FUSE mount before remounting.
+        run({"fusermount3", "-uz", target}, nullptr, 3000);
+        const std::string key = lsm_root() + "/guest/id_ed25519";
+        int rc = run({"sshfs", "-o",
+                      "IdentityFile=" + key + ",StrictHostKeyChecking=no,UserKnownHostsFile=/dev/null,reconnect,ServerAliveInterval=15,cache=yes,kernel_cache,compression=no",
+                      "-p", std::to_string(kSshPort), "wsm@127.0.0.1:/Users/wsm", target}, nullptr, 15000);
+        if (rc == 0) std::cout << "mounted macOS home at " << target << "\n";
+        return rc;
+    }
+    if (cmd == "unmount") {
+        const std::string target = rest.empty() ? (std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/MacHome") : rest[0];
+        int rc = run({"fusermount3", "-uz", target}, nullptr, 5000);
+        if (rc == 0) std::cout << "unmounted " << target << "\n";
+        return rc;
+    }
+    if (cmd == "bench") {
+        const std::string bundle = rest.size() >= 1 ? rest[0] : "at.studio.AsideBrowser";
+        const std::string keys = rest.size() >= 2 ? rest[1] : "20";
+        const std::string bin = fs::exists(fs::path(argv[0]).parent_path() / "lsm-session-bench")
+            ? (fs::path(argv[0]).parent_path() / "lsm-session-bench").string() : "lsm-session-bench";
+        std::string r;
+        request("quit", r);
+        sleep_ms(300);
+        return run({bin, bundle, keys}, nullptr, 120000, [](const std::string& l) { std::cout << l << "\n"; });
+    }
     if (cmd == "disconnect") { std::string r; request("quit", r); return 0; }
     if (cmd == "pause") return cmd_pause();
     if (cmd == "stop") {

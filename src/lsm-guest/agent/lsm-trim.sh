@@ -7,7 +7,7 @@
 # Kept on purpose, because apps rely on them: accountsd, cloudd (CloudKit), contactsd, quicklook,
 # talagent (window restoration), usernoted, coreaudiod, networking, mobileassetd (fonts),
 # keychain/security, WindowServer/Dock/Finder (the session), wallpaper (LSM's backdrop).
-VERSION=9
+VERSION=10
 STAMP=/Library/LSM/trim-version
 OLD_STAMP=/Library/WSM/trim-version
 U=$(id -u)
@@ -52,6 +52,7 @@ user_jobs=(
   com.apple.metrickitd com.apple.diagnosticextensionsd com.apple.ReportCrash com.apple.spindump_agent
   com.apple.accessibility.heard com.apple.wifi.WiFiAgent com.apple.remindd com.apple.SafariBookmarksSyncAgent
   com.apple.weatherd com.apple.tipsd com.apple.helpd
+  com.apple.AirPlayUIAgent com.apple.SidecarDisplayAgent com.apple.BiomeAgent
 )
 system_jobs=(
   com.apple.analyticsd com.apple.audioanalyticsd com.apple.ecosystemanalyticsd com.apple.wifianalyticsd
@@ -64,6 +65,7 @@ system_jobs=(
   com.apple.icloud.findmydeviced com.apple.icloud.searchpartyd com.apple.backupd com.apple.backupd-helper
   com.apple.InstallerDiagnostics.installerdiagd com.apple.InstallerDiagnostics.installerdiagwatcher
   com.apple.wifip2pd com.apple.wifivelocityd com.apple.biometrickitd com.apple.inputanalyticsd com.apple.mediaanalysisd
+  com.apple.airportd com.apple.WirelessRadioManagerd com.apple.bluetoothd com.apple.AirPlayXPCHelper com.apple.sidecar-relay
 )
 
 # The App Store and Apple ID: kept on, and switched back on for

@@ -81,16 +81,21 @@ uint64_t field(const std::string& json, const std::string& key) {
 
 // The first ordinary window of `bundle` in the session's debug JSON, with its size.
 uint32_t window_of(const std::string& json, const std::string& bundle, int& w, int& h) {
+    const uint32_t focused = uint32_t(field(json, "focus"));
+    uint32_t first = 0;
+    int fw = 0, fh = 0;
     for (size_t p = 0; (p = json.find("{\"wid\":", p)) != std::string::npos; ++p) {
         const auto end = json.find('}', p);
         const std::string item = json.substr(p, end - p);
         if (item.find("\"bundle\":\"" + bundle + "\"") == std::string::npos ||
             item.find("\"kind\":\"window\"") == std::string::npos) continue;
-        w = int(field(item, "w"));
-        h = int(field(item, "h"));
-        return uint32_t(field(item, "wid"));
+        const uint32_t id = uint32_t(field(item, "wid"));
+        const int iw = int(field(item, "w")), ih = int(field(item, "h"));
+        if (id == focused) { w = iw; h = ih; return id; }
+        if (!first) { first = id; fw = iw; fh = ih; }
     }
-    return 0;
+    w = fw; h = fh;
+    return first;
 }
 
 void stats(const char* what, std::vector<double> v) {
@@ -118,10 +123,12 @@ int main(int argc, char** argv) {
     int w = 0, h = 0;
     for (int i = 0; i < 200 && !wid; ++i) { sleep_ms(50); wid = window_of(st.debug_json(), bundle, w, h); }
     if (!wid) { std::cerr << "no window of " << bundle << "\n"; return 1; }
-    // Click into the window's middle, as a user would, so it has the keyboard.
+    // Raise and focus the target window first, then click into its middle so it has keyboard focus.
+    st.focus(wid);
+    sleep_ms(250);
     st.mouse_button(wid, w / 2.0, h / 2.0, 0, true);
     st.mouse_button(wid, w / 2.0, h / 2.0, 0, false);
-    sleep_ms(800);
+    for (int i = 0; i < 40 && uint32_t(field(st.debug_json(), "focus")) != wid; ++i) sleep_ms(50);
     auto json = st.debug_json();
     if (std::getenv("LSM_BENCH_VERBOSE")) std::printf("%s\n", json.c_str());
     std::printf("protocol %llu, focus %llu, window %u (%dx%d)\n", (unsigned long long)field(json, "protocol"),
@@ -132,6 +139,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < n; ++i) {
         const auto start = Clock::now();
         st.key(wid, letters[i % 4], true);
+        sleep_ms(20);
         st.key(wid, letters[i % 4], false);
         if (auto when = out.wait(wid, start, 2000)) typed.push_back(std::chrono::duration<double, std::milli>(*when - start).count());
         sleep_ms(250);

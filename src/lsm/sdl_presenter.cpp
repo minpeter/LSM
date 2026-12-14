@@ -65,6 +65,7 @@ const char* scancode_to_qcode(SDL_Scancode sc) {
         case SDL_SCANCODE_SLASH: return "slash";
         case SDL_SCANCODE_NONUSBACKSLASH: return "less";
         case SDL_SCANCODE_CAPSLOCK: return "caps_lock";
+        case SDL_SCANCODE_LANG1: return "caps_lock";
         case SDL_SCANCODE_INSERT: return "insert";
         case SDL_SCANCODE_HOME: return "home";
         case SDL_SCANCODE_PAGEUP: return "pgup";

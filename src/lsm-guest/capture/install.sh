@@ -41,27 +41,34 @@ if [ "$identity" = "-" ]; then
     fi
 fi
 
-# Auto-install Xcode Command Line Tools headlessly if swiftc is missing.
-if ! xcrun --find swiftc >/dev/null 2>&1; then
-    echo "Installing Xcode Command Line Tools headlessly..."
-    touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
-    clt_label=$(softwareupdate -l 2>/dev/null | sed -n "s/^\* Label: //p" | grep -i "Command Line Tools" | tail -n 1 || true)
-    if [ -n "$clt_label" ] && sudo -n true 2>/dev/null; then
-        sudo -n softwareupdate -i "$clt_label" --verbose
-    fi
-    rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
-fi
-
 mkdir -p "$stage/Contents/MacOS" "$base"
 cp Info.plist "$stage/Contents/Info.plist"
-# Cache compiled binary by SHA-256 of Swift sources + Info.plist so re-runs finish in <1s.
 cache_dir="$HOME/Library/Caches/LSM/capture-build"
-src_hash=$(cat *.swift Info.plist | shasum -a 256 | awk "{print \$1}")
+src_hash=$(LC_ALL=C sh -c "cat Info.plist SceneWaker.swift Transport.swift WindowScene.swift WindowStream.swift main.swift" | shasum -a 256 | awk "{print \$1}")
+arch=$(uname -m)
+prebuilt_bin="$PWD/prebuilt/LSMCapture-$arch"
+prebuilt_hash_file="$PWD/prebuilt/LSMCapture-$arch.sha256"
 cached_bin="$cache_dir/$src_hash/LSMCapture"
-if [ -x "$cached_bin" ]; then
+
+if [ -f "$prebuilt_bin" ] && [ -f "$prebuilt_hash_file" ] && [ "$(tr -d "[:space:]" < "$prebuilt_hash_file")" = "$src_hash" ]; then
+    echo "Using prebuilt LSMCapture binary for $arch (zero Xcode CLT needed, $src_hash)"
+    cp "$prebuilt_bin" "$stage/Contents/MacOS/LSMCapture"
+    chmod +x "$stage/Contents/MacOS/LSMCapture"
+elif [ -f "$cached_bin" ]; then
     echo "Using cached LSMCapture binary ($src_hash)"
     cp "$cached_bin" "$stage/Contents/MacOS/LSMCapture"
+    chmod +x "$stage/Contents/MacOS/LSMCapture"
 else
+    # Auto-install Xcode Command Line Tools headlessly if swiftc is missing.
+    if ! xcrun --find swiftc >/dev/null 2>&1; then
+        echo "Installing Xcode Command Line Tools headlessly..."
+        touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+        clt_label=$(softwareupdate -l 2>/dev/null | sed -n "s/^\* Label: //p" | grep -i "Command Line Tools" | tail -n 1 || true)
+        if [ -n "$clt_label" ] && sudo -n true 2>/dev/null; then
+            sudo -n softwareupdate -i "$clt_label" --verbose
+        fi
+        rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+    fi
     xcrun swiftc -swift-version 6 -O *.swift -o "$stage/Contents/MacOS/LSMCapture"
     mkdir -p "$cache_dir/$src_hash"
     cp "$stage/Contents/MacOS/LSMCapture" "$cached_bin"

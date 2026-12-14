@@ -31,3 +31,5 @@ target_link_libraries(lsm-capture-check PRIVATE lsmcore lsm-capture-frame)
 add_executable(lsm-session-bench bench/session_bench.cpp)
 target_compile_options(lsm-session-bench PRIVATE -Wall -Wextra)
 target_link_libraries(lsm-session-bench PRIVATE lsm-session)
+
+install(TARGETS lsm-session-bench RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
