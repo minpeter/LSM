@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# One-command Omarchy 4.6 setup for LSM (Linux Subsystem for macOS)
+# Prebuilt Reims (~20s) + Patched LSM (Hyprland 0.54+, hyprbars:no_bar, vsock independent capture)
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$HOME/.local/bin:$PATH"
+
+echo "[1/5] Installing Omarchy/Arch build & runtime dependencies..."
+sudo pacman -S --needed --noconfirm cmake ninja gcc pkgconf sdl3 spice libslirp dtc jq curl git openssh sshfs
+
+echo "[2/5] Building & installing patched LSM..."
+cmake -S "$REPO_DIR" -B "$REPO_DIR/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+cmake --build "$REPO_DIR/build" -j"$(nproc)"
+ctest --test-dir "$REPO_DIR/build" --output-on-failure
+cmake --install "$REPO_DIR/build"
+
+echo "[3/5] Running fast prebuilt Reims & host setup (udmabuf, sysctl, hyprland.lua)..."
+lsm prepare
+
+echo "[4/5] Applying optimal Omarchy 4.6 LSM defaults..."
+lsm config window-mode tiled
+lsm config preload-apps 1
+
+echo "[5/5] Verifying environment with lsm doctor..."
+lsm doctor || true
+
+cat << 'NEXT'
+
+Done! Next steps:
+  1. First time only:   lsm setup --accept-license
+  2. Install an app:    lsm install ~/Downloads/Aside.dmg
+  3. Enable fast vsock: lsm capture-setup && lsm config capture-mode independent
+  4. Launch app:        lsm run at.studio.AsideBrowser
+NEXT

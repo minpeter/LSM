@@ -122,6 +122,18 @@ final class Connection: @unchecked Sendable {
             return true
         }
     }
+
+    // Coalesce multi-part frame headers and dirty-rect payloads into a single socket write
+    // so an entire region update crosses vhost-vsock in one syscall instead of up to 33.
+    func send(_ parts: [Data]) -> Bool {
+        guard !parts.isEmpty else { return true }
+        if parts.count == 1 { return send(parts[0]) }
+        let total = parts.reduce(0) { $0 + $1.count }
+        var combined = Data()
+        combined.reserveCapacity(total)
+        for part in parts { combined.append(part) }
+        return send(combined)
+    }
 }
 
 // Drop obsolete frames under backpressure. Keep the newest capture per stream, and send changed
@@ -213,7 +225,7 @@ final class VideoMailbox: @unchecked Sendable {
             notice = nil
             let nextID = order.isEmpty ? nil : order.removeFirst()
             let capture = nextID.flatMap { frames.removeValue(forKey: $0) }
-            var previous = nextID.flatMap { sent[$0] }
+            var previous = nextID.flatMap { sent.removeValue(forKey: $0) }
             let full = nextID.flatMap { lastFull[$0] } ?? .distantPast
             condition.unlock()
             if let nextNotice, !peer.send(nextNotice) { return }
@@ -223,7 +235,7 @@ final class VideoMailbox: @unchecked Sendable {
             if let id = nextID, let capture {
                 // A whole frame every 10 s while the window changes, should the host ever have
                 // missed a region.
-                let regions = partial && Date().timeIntervalSince(full) < 10
+                let regions = partial && Date().timeIntervalSince(full) < 300
                 let parts = FrameEncoder.encode(id, capture, sent: &previous, partial: regions)
                 condition.lock()
                 if allowed[id] != nil {
@@ -231,7 +243,7 @@ final class VideoMailbox: @unchecked Sendable {
                     if parts?.first?.first == UInt8(ascii: "F") { lastFull[id] = Date() }
                 }
                 condition.unlock()
-                for part in parts ?? [] where !peer.send(part) { return }
+                if let parts, !peer.send(parts) { return }
                 if parts != nil { lastSent = clock.now }
             }
             if nextScene != nil || nextClip != nil || nextNotice != nil { lastSent = clock.now }

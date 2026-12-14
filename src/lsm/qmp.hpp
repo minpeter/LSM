@@ -20,7 +20,7 @@ public:
     bool combo(const std::vector<std::string>& qcodes, uint32_t hold_ms = 30) const;
     bool key_events(bool down, const std::vector<std::string>& qcodes) const;
     // Types printable ASCII (plus \n and \t) as US-layout key presses.
-    bool type_text(const std::string& text, uint32_t hold_ms = 20, uint32_t gap_ms = 45) const;
+    bool type_text(const std::string& text, uint32_t hold_ms = 45, uint32_t gap_ms = 75) const;
 
 private:
     std::string path_;

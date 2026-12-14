@@ -194,6 +194,7 @@ bool Provisioner::guest_shell(const std::string& cmd) {
     // Clear to neutral first and wait until no verdict shows, so a stale green can't pass a
     // command that hasn't run yet.
     if (!q.type_text("\nprintf '\\033[0m\\033[2J\\033[3J\\033[H'\n")) return false;
+    sleep_ms(1200); // drain clear
     for (int i = 0; i < 60; ++i) {
         std::vector<uint8_t> px; int w = 0, h = 0;
         if (screen(px, w, h) && verdict_of(px, w, h) == 0) break;
@@ -239,6 +240,7 @@ bool Provisioner::ui_signature(uint64_t& sig) const {
 bool Provisioner::open_recovery_terminal() {
     QmpClient q(vm_dir_ + "/qmp.sock");
     for (int attempt = 0; attempt < 4; ++attempt) {
+        if (attempt == 1) { q.key("ret"); sleep_ms(8000); }
         q.key("esc");
         sleep_ms(800);
         q.combo({"shift", "meta_l", "t"}, 100);
@@ -269,7 +271,7 @@ bool Provisioner::step_create() {
     // A folder of the user's choice (the setup screen, or `lsm setup --vm-dir`).
     const std::string where = vm_dir_ != default_vm_dir(vm_) ? " --dir \"" + vm_dir_ + "\"" : std::string();
     // The offline installer: setup drives its install script, no network needed in the guest.
-    if (reims("create " + vm_ + where + " --macos tahoe --offline --memory 6G --cpus 4 --ssh-port " +
+    if (reims("create " + vm_ + where + " --macos tahoe --offline --memory 10G --cpus 8 --ssh-port " +
               std::to_string(ssh_port_) + " --network false") != 0)
         return fail("macOS couldn't be prepared. Check the internet connection and free space, then try again.");
     reims("set " + vm_ + " --env REIMS_VGPU_WINDOW=1");
@@ -469,6 +471,7 @@ bool Provisioner::boot_into_recovery() {
             if (settled < 3) continue;
             for (int tries = 0; tries < 3 && !opened; ++tries) {
                 uint64_t before = sig, after = 0;
+                if (tries == 1) { q.key("ret"); sleep_ms(8000); }
                 q.key("esc");
                 sleep_ms(800);
                 q.combo({"shift", "meta_l", "t"}, 100);

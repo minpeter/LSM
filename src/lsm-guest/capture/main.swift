@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 import Foundation
+import Metal
 import OSLog
 import ScreenCaptureKit
 
@@ -11,6 +12,7 @@ final class CaptureService {
         let stream: SCStream
         var dimensions: CGSize
         let pointPixelScale: CGFloat
+        var fps: Int32
         let token: UUID
         let output: WindowOutput
     }
@@ -23,7 +25,7 @@ final class CaptureService {
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.minimumFrameInterval = CMTime(value: 1, timescale: fps)
         // One buffer can wait in the mailbox while the stream fills the next ones.
-        config.queueDepth = 4
+        config.queueDepth = 2
         config.includeChildWindows = false
         config.ignoreShadowsSingleWindow = true
         config.ignoreGlobalClipSingleWindow = true
@@ -42,7 +44,19 @@ final class CaptureService {
     // Protocol 2 (Linux asks with "VIDEO 2"): regions instead of whole frames, 60 frames a
     // second, and the keyboard focus. Protocol 1 is what LSM before it understands.
     private var version = 1
-    private var fps: Int32 { version >= 2 ? 60 : 20 }
+    private let isSoftwareGPU: Bool = {
+        guard let name = MTLCreateSystemDefaultDevice()?.name.lowercased() else { return false }
+        return name.contains("llvmpipe") || name.contains("swiftshader") || name.contains("lavapipe")
+    }()
+    private func targetFps(for id: CGWindowID) -> Int32 {
+        if let raw = ProcessInfo.processInfo.environment["LSM_CAPTURE_FPS"], let v = Int32(raw), (1...120).contains(v) {
+            return v
+        }
+        guard version >= 2 else { return 20 }
+        let focused = (scene.keyFocus == 0 || id == scene.keyFocus)
+        if isSoftwareGPU { return focused ? 24 : 4 }
+        return focused ? 60 : 15
+    }
 
     nonisolated func accept(_ peer: Connection) {
         let greeting = peer.line()
@@ -141,7 +155,7 @@ final class CaptureService {
             // it on screen. Otherwise sleep until something changes.
             if previous != lastPacket { burst = Date(timeIntervalSinceNow: 0.4) }
             lastPacket = previous
-            if await waker.wait(burst > Date() ? 40 : 300) { burst = Date(timeIntervalSinceNow: 0.4) }
+            if await waker.wait(burst > Date() ? 40 : 2000) { burst = Date(timeIntervalSinceNow: 0.4) }
         }
         waker.stop()
         box.finish()
@@ -163,9 +177,11 @@ final class CaptureService {
             }
             // A window being resized keeps its stream: restarting it for every new size would
             // deliver no frames at all while an edge is dragged.
-            if size != value.dimensions {
+            let wantFps = targetFps(for: id)
+            if size != value.dimensions || wantFps != value.fps {
                 active[id]?.dimensions = size
-                resizing.append((id, value, Self.configuration(size: size, pointPixelScale: value.pointPixelScale, fps: fps)))
+                active[id]?.fps = wantFps
+                resizing.append((id, value, Self.configuration(size: size, pointPixelScale: value.pointPixelScale, fps: wantFps)))
             }
         }
         failed = failed.filter { scene.nodes[$0.key] != nil }
@@ -175,7 +191,8 @@ final class CaptureService {
             let filter = SCContentFilter(desktopIndependentWindow: node.source)
             let size = node.bounds.size
             let pointPixelScale = CGFloat(filter.pointPixelScale)
-            let config = Self.configuration(size: size, pointPixelScale: pointPixelScale, fps: fps)
+            let wantFps = targetFps(for: id)
+            let config = Self.configuration(size: size, pointPixelScale: pointPixelScale, fps: wantFps)
             let token = UUID()
             let output = WindowOutput(id: id, token: token, mailbox: box) { [weak self] id, token, error in
                 Task { @MainActor in self?.streamFailed(id, token: token, error: error) }
@@ -184,7 +201,7 @@ final class CaptureService {
             do {
                 try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: samples)
                 let value = Active(stream: stream, dimensions: size, pointPixelScale: pointPixelScale,
-                                   token: token, output: output)
+                                   fps: wantFps, token: token, output: output)
                 active[id] = value
                 starting[id] = value
             } catch {

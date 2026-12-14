@@ -49,10 +49,17 @@ inline bool safari_address_popup(const GuestWindow& child, const GuestWindow& pa
            contains_window(parent, child);
 }
 
+inline bool chromium_status_strip(const GuestWindow& child, const GuestWindow& parent) {
+    // Chromium/Electron link-hover URL preview strips (e.g. 631x25) are untitled layer-0
+    // windows fully inside their parent browser window.
+    return child.layer == 0 && child.h <= 48 && child.title.empty() && parent.h > 120 &&
+           contains_window(parent, child);
+}
+
 inline void attach_popup(GuestWindow& child, const GuestWindow& parent) {
     if (child.system_overlay || !parent.normal() || child.pid != parent.pid || child.z <= parent.z)
         return;
-    if (child.layer == 0 && !safari_address_popup(child, parent)) return;
+    if (child.layer == 0 && !safari_address_popup(child, parent) && !chromium_status_strip(child, parent)) return;
     child.parent = parent.wid;
     child.embedded = contains_window(parent, child);
 }

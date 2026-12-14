@@ -43,6 +43,8 @@ bool CaptureConnection::connect_vsock(int port, const std::string& hello,
                                       const std::atomic<bool>& running, std::string& reply) {
     const int fd = ::socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
+    const int rcvbuf = 4 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
     const timeval limit{0, 200000};
     if (setsockopt(fd, AF_VSOCK, SO_VM_SOCKETS_CONNECT_TIMEOUT, &limit, sizeof limit) != 0) {
         ::close(fd);

@@ -203,24 +203,19 @@ bool QmpClient::type_text(const std::string& text, uint32_t hold_ms, uint32_t ga
     if (!c.cmd(key_event_cmd({{"shift", false}, {"shift_r", false}, {"ctrl", false}, {"ctrl_r", false},
                               {"meta_l", false}, {"meta_r", false}}), r))
         return false;
-    // Explicit down/up on one connection, paced below usb-kbd's 10 ms poll so its 16-entry
-    // queue never drops a key-up or shift-up.
-    bool held = false;
+    (void)hold_ms; (void)gap_ms;
+    // Atomic QMP send-key per character so nested KVM + llvmpipe USB-HID never drops keys.
     for (char ch : text) {
         bool shift;
         const char* q;
         if (!ascii_key(ch, shift, q)) continue;
-        if (shift != held) {
-            if (!one("shift", shift)) return false;
-            held = shift;
-            sleep_ms(hold_ms);
-        }
-        if (!one(q, true)) { one(q, false); if (held) one("shift", false); return false; }
-        sleep_ms(hold_ms);
-        if (!one(q, false)) { one(q, false); if (held) one("shift", false); return false; }
-        sleep_ms(gap_ms);
+        std::string ks = shift
+            ? std::string(R"([{"type":"qcode","data":"shift"},{"type":"qcode","data":")") + q + R"("}])"
+            : std::string(R"([{"type":"qcode","data":")") + q + R"("}])";
+        std::string cmd = std::string(R"({"execute":"send-key","arguments":{"keys":)") + ks + R"(,"hold-time":110}})";
+        if (!c.cmd(cmd, r)) return false;
+        sleep_ms(260);
     }
-    if (held) one("shift", false);
     return true;
 }
 

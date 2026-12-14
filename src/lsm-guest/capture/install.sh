@@ -30,18 +30,42 @@ if [ "$identity" = "-" ]; then
         eval "set -- $(security list-keychains -d user | tr '\n' ' ')"
         security list-keychains -d user -s "$@" "$keychain"
     fi
-    if security find-identity -v -p codesigning "$keychain" | grep -q "\"$name\""; then
-        identity=$name
+    # Sign with the persistent self-signed identity hash (without requiring root CA trust):
+    # codesign produces a stable Designated Requirement (identifier + certificate leaf hash)
+    # so macOS TCC preserves Screen Recording and Accessibility grants across every rebuild!
+    cert_hash=$(security find-identity -p codesigning "$keychain" | awk -v n="$name" "index(\$0, n){print \$2; exit}")
+    if [ -n "$cert_hash" ]; then
+        identity=$cert_hash
     else
-        echo "Signing ad hoc: macOS does not trust \"$name\" yet, so every rebuild needs the permissions again."
-        echo "To trust it once, run in Terminal in macOS:"
-        echo "  security find-certificate -c \"$name\" -p \"$keychain\" > /tmp/lsm.pem && security add-trusted-cert -r trustRoot -p codeSign -k \"$keychain\" /tmp/lsm.pem"
+        echo "Warning: persistent signing identity not found; falling back to ad hoc signing."
     fi
+fi
+
+# Auto-install Xcode Command Line Tools headlessly if swiftc is missing.
+if ! xcrun --find swiftc >/dev/null 2>&1; then
+    echo "Installing Xcode Command Line Tools headlessly..."
+    touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+    clt_label=$(softwareupdate -l 2>/dev/null | sed -n "s/^\* Label: //p" | grep -i "Command Line Tools" | tail -n 1 || true)
+    if [ -n "$clt_label" ] && sudo -n true 2>/dev/null; then
+        sudo -n softwareupdate -i "$clt_label" --verbose
+    fi
+    rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
 fi
 
 mkdir -p "$stage/Contents/MacOS" "$base"
 cp Info.plist "$stage/Contents/Info.plist"
-xcrun swiftc -swift-version 6 -O *.swift -o "$stage/Contents/MacOS/LSMCapture"
+# Cache compiled binary by SHA-256 of Swift sources + Info.plist so re-runs finish in <1s.
+cache_dir="$HOME/Library/Caches/LSM/capture-build"
+src_hash=$(cat *.swift Info.plist | shasum -a 256 | awk "{print \$1}")
+cached_bin="$cache_dir/$src_hash/LSMCapture"
+if [ -x "$cached_bin" ]; then
+    echo "Using cached LSMCapture binary ($src_hash)"
+    cp "$cached_bin" "$stage/Contents/MacOS/LSMCapture"
+else
+    xcrun swiftc -swift-version 6 -O *.swift -o "$stage/Contents/MacOS/LSMCapture"
+    mkdir -p "$cache_dir/$src_hash"
+    cp "$stage/Contents/MacOS/LSMCapture" "$cached_bin"
+fi
 if [ "$identity" = "-" ]; then
     codesign --force --sign - --identifier org.lsm.capture "$stage"
 else

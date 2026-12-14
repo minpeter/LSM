@@ -24,7 +24,7 @@ void on_signal(int) { g_stop = 1; }
 constexpr int kTileMinW = 480, kTileMinH = 320;
 // Linux-side resizes: how often macOS gets the new size while an edge is dragged, and how long
 // after the last change the drag counts as over.
-constexpr int64_t kResizeEveryMs = 40, kResizeSettleMs = 700;
+constexpr int64_t kResizeEveryMs = 40, kResizeSettleMs = 250;
 }
 
 static void hypr_dispatch(const std::string& addr, const std::string& what);
@@ -209,6 +209,16 @@ void SdlPresenter::apply(Op& op) {
                 const auto& g = it->second.g;
                 SDL_SetWindowTitle(it->second.win, !g.title.empty() ? g.title.c_str() :
                                    (g.owner.empty() ? "macOS" : g.owner.c_str()));
+                if (!it->second.tiled && !op.text.empty() && g.w > 0 && g.h > 0 &&
+                    (!g.normal() || g.w < kTileMinW || g.h < kTileMinH)) {
+                    const std::string addr = op.text;
+                    const int rw = std::max(1, static_cast<int>(std::lround(g.w * it->second.scale)));
+                    const int rh = std::max(1, static_cast<int>(std::lround(g.h * it->second.scale)));
+                    std::thread([addr, rw, rh] {
+                        hypr_dispatch(addr, hypr_resize(rw, rh));
+                        run({"hyprctl", "dispatch", "hl.dsp.window.center({ window = \"address:" + addr + "\" })"}, nullptr, 5000);
+                    }).detach();
+                }
                 if (tiling_ && !op.text.empty()) {
                     {
                         std::lock_guard<std::mutex> lk(tile_mu_);
@@ -548,7 +558,7 @@ static void hypr_dispatch(const std::string& addr, const std::string& what) {
 }
 
 static std::string hypr_resize(int w, int h) {
-    return "hl.dsp.window.resize({ x = " + std::to_string(w) + ", y = " + std::to_string(h) + " })";
+    return "hl.dsp.window.resize({ x = " + std::to_string(w) + ", y = " + std::to_string(h) + ", relative = false })";
 }
 
 // The window's Hyprland address, found by a unique title (the lookup runs off the main thread,
@@ -569,7 +579,7 @@ void SdlPresenter::find_addr(HostWin& hw) {
             std::string out;
             if (run({"hyprctl", "clients", "-j"}, &out, 3000) == 0) {
                 auto t = out.find("\"title\": \"" + token + "\"");
-                auto a = t == std::string::npos ? t : out.rfind("\"address\": \"", t);
+                auto a = t == std::string::npos ? t : out.rfind("\"address\": \"0x", t);
                 if (a != std::string::npos) { a += 12; addr = out.substr(a, out.find('"', a) - a); }
             }
             if (addr.empty()) sleep_ms(50);
@@ -603,9 +613,9 @@ void SdlPresenter::resize(HostWin& hw, int w, int h) {
 // edits to hyprland.lua. Patterns must match the whole class or title.
 void SdlPresenter::tile_rules() {
     run({"hyprctl", "eval",
-         "hl.window_rule({ match = { class = \"lsm-mac-tiled\" }, tag = \"-default-opacity\", opacity = \"1 1\" })\n"
+         "hl.window_rule({ match = { class = \"lsm-mac-tiled\" }, tag = \"-default-opacity\", border_size = 0, rounding = 0, opacity = \"1 1\", [\"hyprbars:no_bar\"] = true })\n"
          "hl.window_rule({ match = { class = \"lsm-mac-tiled\", initial_title = \"lsm-float-.*\" }, "
-         "float = true, border_size = 0, rounding = 0 })"},
+         "float = true, border_size = 0, rounding = 0, [\"hyprbars:no_bar\"] = true })"},
         nullptr, 5000);
 }
 
@@ -726,7 +736,7 @@ void SdlPresenter::tile_sync() {
         // each monitor's active (and special) workspace.
         std::map<int, std::pair<int, int>> origin;
         std::set<int> shown_ws;
-        const std::regex active_ws("\"(?:activeWorkspace|specialWorkspace)\": \\{\\s*\"id\": (-?\\d+)");
+        const std::regex active_ws("\"(?:activeWorkspace|specialWorkspace)\": \\{[^}]*\"id\": (-?\\d+)");
         for (const std::string& m : json_entries(mo)) {
             for (auto r = std::sregex_iterator(m.begin(), m.end(), active_ws); r != std::sregex_iterator(); ++r)
                 if (int id = std::stoi((*r)[1]); id != 0) shown_ws.insert(id);
@@ -756,7 +766,16 @@ void SdlPresenter::tile_sync() {
             // Windows on hidden workspaces keep their last frame; the ones on screen get theirs.
             int ws = 0, x, y, w, h, mon = 0;
             if (!json_int(c, "id", ws) || !shown_ws.contains(ws)) { hidden.insert(wid); continue; }
-            if (floating) { floats.insert(wid); continue; }
+            if (floating) {
+                int fw = 0, fh = 0;
+                if (streamer_->mode() != CaptureMode::Independent && json_pair(c, "size", fw, fh) && fw >= 200 && fh >= 200) {
+                    if (!streamer_->resize_floating(wid, static_cast<int>(fw / sc), static_cast<int>(fh / sc)))
+                        floats.insert(wid);
+                } else {
+                    floats.insert(wid);
+                }
+                continue;
+            }
             tiled.insert(wid);
             if (!json_pair(c, "at", x, y) || !json_pair(c, "size", w, h) || !json_int(c, "monitor", mon) ||
                 !origin.contains(mon))

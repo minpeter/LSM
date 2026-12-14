@@ -240,6 +240,7 @@ void Streamer::independent_input() {
     QmpSession qmp(qmp_socket(vm_, "in"), vm_dir_ + "/qmp.sock");
     std::unique_ptr<CaptureConnection> relay;
     std::set<std::string> keys;
+    std::map<std::string, int64_t> key_down_ms;
     std::set<int> buttons;
 
     auto send = [&](const std::string& events) {
@@ -310,10 +311,18 @@ void Streamer::independent_input() {
             if (event.down) {
                 const bool here = keyboard_target(event.wid);
                 if (here) ++direct_;
-                if ((here || authorize("key")) && send(key_event(event.code, true)))
+                if ((here || authorize("key")) && send(key_event(event.code, true))) {
                     keys.insert(event.code);
-            } else if (keys.contains(event.code) && send(key_event(event.code, false))) {
-                keys.erase(event.code);
+                    key_down_ms[event.code] = now_ms();
+                }
+            } else if (keys.contains(event.code)) {
+                // macOS polls virtual usb-kbd at 125 Hz (8 ms); a <18 ms down->up pair can be missed.
+                if (auto kt = key_down_ms.find(event.code); kt != key_down_ms.end()) {
+                    const int64_t held = now_ms() - kt->second;
+                    if (held < 18) sleep_ms(18 - held);
+                    key_down_ms.erase(kt);
+                }
+                if (send(key_event(event.code, false))) keys.erase(event.code);
             }
             continue;
         }

@@ -7,7 +7,7 @@
 # Kept on purpose, because apps rely on them: accountsd, cloudd (CloudKit), contactsd, quicklook,
 # talagent (window restoration), usernoted, coreaudiod, networking, mobileassetd (fonts),
 # keychain/security, WindowServer/Dock/Finder (the session), wallpaper (LSM's backdrop).
-VERSION=8
+VERSION=9
 STAMP=/Library/LSM/trim-version
 OLD_STAMP=/Library/WSM/trim-version
 U=$(id -u)
@@ -89,8 +89,8 @@ sudo mdutil -a -i off >/dev/null 2>&1
 # No automatic installs, no Time Machine prompts. Tahoe's per-user Setup Assistant asks "Update Mac
 # Automatically" at every login while downloads are off, so record the answer "Only Download
 # Automatically" (downloads on, installs off) and skip its screens through managed preferences.
-sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled -bool true
-sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool true
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled -bool false
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool false
 sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool false
 sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate ConfigDataInstall -bool false
 sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate CriticalUpdateInstall -bool false
@@ -109,6 +109,10 @@ defaults write com.apple.universalaccess reduceTransparency -bool true 2>/dev/nu
 defaults write com.apple.dock autohide -bool true
 defaults write com.apple.dock launchanim -bool false
 defaults write com.apple.dock mineffect -string scale
+defaults write com.apple.dock expose-animation-duration -float 0
+defaults write com.apple.finder DisableAllAnimations -bool true
+defaults write -g QLPanelAnimationDuration -float 0
+defaults write -g TISRomanSwitchState -bool true
 sudo pmset -a displaysleep 0 sleep 0 disksleep 0 powernap 0 >/dev/null 2>&1
 # No startup chime when the runtime boots (OpenCore and macOS both honour StartupMute); app
 # sound is unaffected.

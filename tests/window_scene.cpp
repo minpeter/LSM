@@ -79,4 +79,27 @@ int main() {
     check(parse_buttons("9,9,0,16,1/29,9,14,16,1/49,9,14,16,1").empty() &&
           parse_buttons("9,9,14,16,2/29,9,14,16,1/49,9,14,16,1").empty() &&
           parse_buttons("a,9,14,16,1/29,9,14,16,1/49,9,14,16,1").empty(), "Malformed buttons give none");
+
+    // Chromium/Aside link-hover status strip (layer 0, 631x25) & Caps Lock badge (layer 3, 84x77)
+    const GuestWindow aside{.wid=67, .pid=1919, .z=0, .x=10, .y=40, .w=1900, .h=1034,
+                            .bundle="at.studio.AsideBrowser"};
+    GuestWindow status_strip{.wid=76, .pid=1919, .layer=0, .z=1, .x=32, .y=1043, .w=631, .h=25,
+                             .bundle=aside.bundle};
+    attach_popup(status_strip, aside);
+    check(status_strip.parent == aside.wid && status_strip.embedded && !status_strip.presented(),
+          "Chromium link-hover status strip embeds inside parent window instead of spawning a floating window");
+    check(!covers_window(status_strip, aside), "Embedded status strip must not mask parent pixels");
+
+    GuestWindow caps_badge{.wid=50, .pid=1919, .layer=3, .z=2, .x=230, .y=357, .w=84, .h=77,
+                           .bundle=aside.bundle};
+    attach_popup(caps_badge, aside);
+    check(caps_badge.parent == aside.wid && caps_badge.embedded && !caps_badge.presented(),
+          "macOS layer-3 Caps Lock badge embeds inside parent window without white popup box");
+    check(!covers_window(caps_badge, aside), "Embedded Caps Lock badge must not be filled with #ECECEC");
+
+    GuestWindow aside_win2{.wid=99, .pid=1919, .layer=0, .z=3, .x=100, .y=100, .w=900, .h=650,
+                           .bundle=aside.bundle};
+    attach_popup(aside_win2, aside);
+    check(aside_win2.normal() && aside_win2.presented() && !aside_win2.embedded,
+          "A real second Aside browser window stays independent");
 }

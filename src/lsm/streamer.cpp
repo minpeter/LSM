@@ -594,12 +594,29 @@ void Streamer::apply_window_list(const std::string& list) {
             seen[g.wid] = g;
             order.push_back(g.wid);
         }
-        // Anchor transient popovers to the app's front window or modal panel.
+        // Anchor transient popovers and in-window Chromium status strips to the app's front window.
         if (mode_ == CaptureMode::DesktopCrop) for (auto& [wid, g] : seen) {
-            if (g.is_toplevel()) continue;
+            if (g.is_toplevel()) {
+                if (g.h <= 48 && g.title.empty()) {
+                    for (const auto& [w2, p] : seen) {
+                        if (w2 != wid && p.is_toplevel() && p.pid == g.pid && p.z < g.z &&
+                            p.h > 120 && contains_window(p, g)) {
+                            g.parent = w2;
+                            g.embedded = true;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
             int best = -1;
-            for (auto& [w2, p] : seen)
-                if (p.is_toplevel() && p.pid == g.pid && p.z > best) { best = p.z; g.parent = w2; }
+            const Win* best_p = nullptr;
+            for (const auto& [w2, p] : seen)
+                if (p.is_toplevel() && p.pid == g.pid && p.z > best) { best = p.z; best_p = &p; }
+            if (best_p) {
+                g.parent = best_p->wid;
+                if (contains_window(*best_p, g) && g.z > best_p->z) g.embedded = true;
+            }
         }
     }
 
@@ -693,6 +710,20 @@ void Streamer::arrange(uint32_t wid, int x, int y, int w, int h) {
         ar_q_[wid] = Rect{x, y, w, h};
     }
     ar_cv_.notify_one();
+}
+
+bool Streamer::resize_floating(uint32_t wid, int w, int h) {
+    Win g;
+    if (!lookup(wid, g) || g.layer != 0 || g.w < 200 || g.h < 200) return false;
+    if (std::abs(g.w - w) <= 6 && std::abs(g.h - h) <= 6) return false;
+    int sw, sh;
+    { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
+    const int tw = std::clamp(w, 200, sw);
+    const int th = std::clamp(h, 200, std::max(200, sh - kMenuBarPt));
+    const int tx = std::clamp(g.x, 0, std::max(0, sw - tw));
+    const int ty = std::clamp(g.y, kMenuBarPt, std::max(kMenuBarPt, sh - th));
+    arrange(wid, tx, ty, tw, th);
+    return true;
 }
 
 // macOS ignores short corner drags now and then (12 pt toward a screen edge, say). Swinging 40 pt
@@ -1100,7 +1131,7 @@ void Streamer::capture_loop() {
         int64_t t0 = now_ms();
         // Right after input, screendumps (always fresh); otherwise VNC's pushed changes.
         const bool typing = now_ms() - last_input_ms_.load() < 1500;
-        const bool vnc = vnc_live_.load() && !typing;
+        const bool vnc = vnc_live_.load() && !typing && fb_w_ >= 1000;
         int bpp = 4;
         std::unique_lock<std::mutex> fb_lock(fb_mu_, std::defer_lock);
         const uint8_t* src = nullptr;
@@ -1246,7 +1277,7 @@ void Streamer::capture_loop() {
             std::unique_lock<std::mutex> lk(cap_mu_);
             cap_cv_.wait_for(lk, std::chrono::milliseconds(250), [&] { return cap_kick_.exchange(false); });
         } else {
-            int64_t budget = typing ? 8 : 160, spent = now_ms() - t0;
+            int64_t budget = typing ? 8 : 40, spent = now_ms() - t0;
             if (spent < budget) {
                 std::unique_lock<std::mutex> lk(cap_mu_);
                 cap_cv_.wait_for(lk, std::chrono::milliseconds(budget - spent), [&] { return cap_kick_.exchange(false); });

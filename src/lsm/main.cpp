@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <thread>
@@ -293,7 +294,27 @@ int cmd_doctor() {
     };
     bool all = true;
     all &= line(access("/dev/kvm", R_OK | W_OK) == 0, "/dev/kvm usable", "enable virtualization; sudo usermod -aG kvm $USER");
-    all &= line(access("/dev/udmabuf", R_OK | W_OK) == 0, "/dev/udmabuf usable", "join the kvm group and log in again");
+    all &= line(access("/dev/udmabuf", R_OK | W_OK) == 0, "/dev/udmabuf usable",
+                "add udev rule KERNEL==\"udmabuf\", MODE=\"0666\" or run lsm prepare");
+    line(access("/dev/vhost-vsock", R_OK | W_OK) == 0, "/dev/vhost-vsock usable (fast independent capture)",
+         "sudo modprobe vhost_vsock; ensure user is in kvm group");
+    {
+        std::ifstream mf("/proc/sys/vm/max_map_count");
+        long long mmc = 0;
+        if (mf) mf >> mmc;
+        line(mmc >= 262144, "vm.max_map_count >= 262144 (currently " + std::to_string(mmc) + ")",
+             "sudo sysctl -w vm.max_map_count=262144");
+    }
+    if (const char* home = std::getenv("HOME")) {
+        const fs::path hl = fs::path(home) / ".config/hypr/hyprland.lua";
+        if (fs::exists(hl)) {
+            std::ifstream f(hl);
+            std::string body((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            line(body.find("hyprbars:no_bar") != std::string::npos && body.find("lsm-mac") != std::string::npos,
+                 "Omarchy Hyprland rules (hyprbars:no_bar for lsm-mac)",
+                 "run lsm prepare or add hl.window_rule for ^lsm-mac$ and ^lsm-mac-tiled$");
+        }
+    }
     std::string out;
     bool rc = run({reims_ctl_bin(), "--version"}, &out, 10000) == 0;
     all &= line(rc, "reims-ctl (" + reims_ctl_bin() + ")", "install reims-vgpu: scripts/install-ctl.sh");

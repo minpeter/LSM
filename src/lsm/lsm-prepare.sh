@@ -79,18 +79,80 @@ if ! command -v git >/dev/null || ! command -v curl >/dev/null; then
     esac
 fi
 
-step=2; last="Downloading Reims"; state running 2 "$last"
-if [[ ! -d $checkout/.git ]]; then
-    rm -rf -- "$checkout"
-    git init -q "$checkout"
-    git -C "$checkout" remote add origin "$repo"
-fi
-git -C "$checkout" fetch --depth 1 origin "$ref"
-git -C "$checkout" checkout -q --detach FETCH_HEAD
+# Ensure /dev/udmabuf and vm.max_map_count are configured for QEMU + reims-vgpu.
+configure_host_tuning() {
+    if [[ ! -e /etc/udev/rules.d/99-udmabuf.rules ]]; then
+        echo 'KERNEL=="udmabuf", MODE="0666"' | sudo tee /etc/udev/rules.d/99-udmabuf.rules >/dev/null
+        sudo udevadm control --reload-rules >/dev/null 2>&1 || true
+        sudo udevadm trigger /dev/udmabuf >/dev/null 2>&1 || true
+    fi
+    if [[ $(cat /proc/sys/vm/max_map_count 2>/dev/null || echo 0) -lt 262144 ]]; then
+        echo "vm.max_map_count = 262144" | sudo tee /etc/sysctl.d/99-lsm-vm.conf >/dev/null
+        sudo sysctl -w vm.max_map_count=262144 >/dev/null 2>&1 || true
+    fi
+    if [[ -f "$HOME/.config/hypr/hyprland.lua" ]] && ! grep -q "hyprbars:no_bar.*lsm-mac\|lsm-mac.*hyprbars:no_bar" "$HOME/.config/hypr/hyprland.lua"; then
+        cat >> "$HOME/.config/hypr/hyprland.lua" << 'HYPR'
 
-step=3; last="Building Reims and QEMU. This takes 20 to 60 minutes"; state running 3 "$last"
-# --yes installs what it needs through sudo, which the shim above makes a window.
-"$checkout/scripts/install-ctl.sh" --yes
+-- LSM (Linux Subsystem for macOS) Omarchy 4.6 window rules
+hl.window_rule({ match = { class = "^lsm-mac$" }, tag = "-default-opacity", float = true, border_size = 0, rounding = 0, opacity = "1 1", ["hyprbars:no_bar"] = true })
+hl.window_rule({ match = { class = "^lsm-mac-tiled$" }, tag = "-default-opacity", border_size = 0, rounding = 0, opacity = "1 1", ["hyprbars:no_bar"] = true })
+HYPR
+        hyprctl reload >/dev/null 2>&1 || true
+    fi
+}
+
+install_prebuilt_reims() {
+    [[ $(uname -m) == x86_64 ]] || return 1
+    [[ ${REIMS_FROM_SOURCE:-0} == 0 ]] || return 1
+    step=2; last="Downloading prebuilt Reims & QEMU (~20s instead of 45m build)"; state running 2 "$last"
+    local url
+    url=$(curl -fsSL https://api.github.com/repos/steelbrain/reims-vgpu/releases/latest 2>/dev/null         | grep -oE 'https://github\.com/steelbrain/reims-vgpu/releases/download/[^"]+linux-x86_64\.tar\.gz' | head -n 1 || true)
+    [[ -n $url ]] || return 1
+
+    # Install Arch/Omarchy runtime shared libraries needed by prebuilt QEMU (spice, libslirp, dtc, Vulkan).
+    if [[ -f /etc/os-release ]]; then
+        . /etc/os-release
+        if [[ " ${ID:-} ${ID_LIKE:-} " == *" arch "* ]]; then
+            local pkgs=(spice libslirp dtc sdl3 jq)
+            if ! ls /usr/share/vulkan/icd.d/*.json >/dev/null 2>&1; then pkgs+=(vulkan-swrast); fi
+            sudo pacman -S --needed --noconfirm "${pkgs[@]}" || return 1
+        fi
+    fi
+
+    local opt_dir="$HOME/.local/opt/reims-vgpu"
+    local tmp_tar
+    tmp_tar=$(mktemp /tmp/reims-vgpu.XXXXXX.tar.gz)
+    curl -fL --retry 3 "$url" -o "$tmp_tar" || { rm -f "$tmp_tar"; return 1; }
+    mkdir -p "$opt_dir" "$HOME/.local/bin" "$HOME/.local/share/reims-ctl/qemu"
+    tar -xzf "$tmp_tar" -C "$opt_dir" --strip-components=1 || { rm -f "$tmp_tar"; return 1; }
+    rm -f "$tmp_tar"
+
+    for b in reims-ctl reims-restore reims-util; do
+        [[ -x "$opt_dir/bin/$b" ]] && ln -sf "$opt_dir/bin/$b" "$HOME/.local/bin/$b"
+        [[ -x "$opt_dir/$b" ]] && ln -sf "$opt_dir/$b" "$HOME/.local/bin/$b"
+    done
+    if [[ -d "$opt_dir/qemu" ]]; then
+        ln -sfn "$opt_dir/qemu" "$HOME/.local/share/reims-ctl/qemu/current"
+    fi
+    configure_host_tuning
+    reims_ctl >/dev/null
+}
+
+if ! install_prebuilt_reims; then
+    step=2; last="Downloading Reims source"; state running 2 "$last"
+    if [[ ! -d $checkout/.git ]]; then
+        rm -rf -- "$checkout"
+        git init -q "$checkout"
+        git -C "$checkout" remote add origin "$repo"
+    fi
+    git -C "$checkout" fetch --depth 1 origin "$ref"
+    git -C "$checkout" checkout -q --detach FETCH_HEAD
+
+    step=3; last="Building Reims and QEMU from source (20 to 60 minutes)"; state running 3 "$last"
+    # --yes installs what it needs through sudo, which the shim above makes a window.
+    "$checkout/scripts/install-ctl.sh" --yes
+    configure_host_tuning
+fi
 
 reims_ctl >/dev/null || fail "Reims's installer finished, but reims-ctl is not there."
 state done 3 "Reims is installed"
